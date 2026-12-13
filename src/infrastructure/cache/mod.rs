@@ -1,7 +1,7 @@
 use std::{fmt::Debug, path::Path};
 
 use quick_xml::{de, se};
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 

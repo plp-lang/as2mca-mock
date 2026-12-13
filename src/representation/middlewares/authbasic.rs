@@ -1,8 +1,8 @@
-use std::str::from_utf8;
+use std::{future, str::from_utf8};
 
 use axum::{
   extract::FromRequestParts,
-  http::{header::AUTHORIZATION, request::Parts},
+  http::{HeaderMap, header::AUTHORIZATION, request::Parts},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 
@@ -17,9 +17,14 @@ where
 {
   type Rejection = Error;
 
-  async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-    let authorization = parts
-      .headers
+  fn from_request_parts(parts: &mut Parts, _state: &S) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+    future::ready(Self::from_headers(&parts.headers))
+  }
+}
+
+impl AuthBasic {
+  fn from_headers(headers: &HeaderMap) -> Result<Self, Error> {
+    let authorization = headers
       .get(AUTHORIZATION)
       .ok_or(Error::AuthorizationHeaderIsMissing)?
       .to_str()
