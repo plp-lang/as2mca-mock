@@ -63,13 +63,16 @@ impl DiskCacheManager {
   where
     T: Sync + Serialize,
   {
+    self.set_bytes(tags, se::to_string(data)?.as_bytes())
+  }
+
+  pub(crate) fn set_bytes(&self, tags: &[&str], data: &[u8]) -> Result<(), Error> {
     let write_txn = self.db.begin_write()?;
     {
       let mut table = write_txn.open_table(TABLE)?;
       let key = Self::generate_key(tags);
-      let value = se::to_string(data)?;
-      tracing::debug!(tags = tags.join("+"), len = &value.len(), "Disk cache SET");
-      table.insert(key.as_str(), value.as_bytes())?;
+      tracing::debug!(tags = tags.join("+"), len = data.len(), "Disk cache SET");
+      table.insert(key.as_str(), data)?;
     }
     write_txn.commit()?;
     Ok(())
@@ -80,6 +83,14 @@ impl DiskCacheManager {
   where
     T: DeserializeOwned + Serialize + Sync,
   {
+    self.read_bytes(tags, |value| Ok(de::from_reader(value)?))
+  }
+
+  pub(crate) fn get_bytes(&self, tags: &[&str]) -> Result<Option<Vec<u8>>, Error> {
+    self.read_bytes(tags, |value| Ok(value.to_vec()))
+  }
+
+  fn read_bytes<T>(&self, tags: &[&str], decode: impl FnOnce(&[u8]) -> Result<T, Error>) -> Result<Option<T>, Error> {
     let read_txn = self.db.begin_read()?;
     let table = read_txn.open_table(TABLE)?;
     let key = Self::generate_key(tags);
@@ -88,7 +99,7 @@ impl DiskCacheManager {
       return Ok(None);
     };
     let value = value_bytes.value();
-    let data: T = de::from_reader(value)?;
+    let data = decode(value)?;
     tracing::debug!(tags = tags.join("+"), len = value.len(), "Disk cache HIT");
     Ok(Some(data))
   }

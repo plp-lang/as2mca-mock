@@ -1,6 +1,9 @@
 use as2mca_api::{
   client::Client,
-  requests::{SessionInit, XML_HEADER},
+  requests::{
+    self, XML_HEADER,
+    owned::{self, Request, RequestBody},
+  },
   responses::{
     Application, Attribute, AuthenticationURL, BackwardReferences, CheckResult, ChildClasses, Class, Classes,
     ClientScript, Columns, Controls, CoreInfo, DebugText, Done, Guides, GuidesGroups, HelpSystemInfo, Limit,
@@ -31,22 +34,20 @@ use crate::{
   },
   representation::{
     app::AppState,
-    dto::requests::{
-      ClassChildrenGet, ClassGet, ClassMethodsGet, ClassNeedCollectionIDCheck, ClassStatesGet, ClassTransitionsGet,
-      ClassViewsGet, ClassesGet, ContextInformationAvailableCheck, DebugTextGet, Disconnect,
-      EmbeddedInteractionAvailableCheck, EmbeddedInteractionGet, EmbeddedInteractionGetResource,
-      EmbeddedInteractionPost, EmbeddedInteractionRequiredCheck, Filter, GuidesGet, GuidesGroupsGet, MethodBegin,
-      MethodClientScriptGet, MethodControlsGet, MethodEnd, MethodExecute, MethodParametersGet, MethodValidate,
-      MethodValidateDefault, MethodVariablesGet, NetworkInformationSet, NovoAllowedCheck, ObjectBackwardReferencesGet,
-      ObjectClassAndArchiveKeyGet, ObjectsLock, ObjectsUnlock, PipeTextGet, Request, RequestKind,
-      SystemApplicationNameGet, SystemContextGet, SystemContextInfoGet, SystemCoreInfoGet, SystemHelpSystemInfoGet,
-      SystemInfoGet, SystemLimitGet, SystemNetAddressSet, SystemOptionEnabledCheck, SystemServerVersionGet,
-      SystemSettingGet, SystemSettingsGet, SystemUserPrivilegedGet, TypesGet, UserBelongsGroupCheck, UserInfoGet,
-      UserProfilePropertyGet, ViewColumnsGet, ViewDataGetCancelable,
-    },
     middlewares::{jsessionid::JSessionId, war_path::WarPath},
   },
 };
+
+use super::replay;
+
+macro_rules! replay_or {
+  ($state:expr, $request_xml:expr, $fallback:expr) => {
+    return match replay::exchange($state, $request_xml).await? {
+      Some(response) => Ok(response),
+      None => $fallback,
+    }
+  };
+}
 
 /// # Errors
 #[allow(clippy::too_many_lines)]
@@ -60,385 +61,182 @@ pub async fn api(
   let request: Request = match quick_xml::de::from_str(body_str) {
     Ok(req) => req,
     Err(err) => {
-      warn!(err = %err, body = %body_str, "XML deserialization error. The server API has changed and is incompatible with the current library version. Please open an issue in the project repository and include the details below.");
-      match &state.proxy {
-        Some(client) => {
-          let url = client.base_url.join("/api".trim_start_matches('/'))?;
-
-          let body = client
-            .reqwest
-            .post(url)
-            .body(body)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-
-          let mut headers = HeaderMap::new();
-          headers.insert(CONTENT_TYPE, "text/xml; charset=utf-8".parse()?);
-          headers.insert(CONTENT_LENGTH, format!("{}", body.len()).parse()?);
-
-          return Ok((StatusCode::OK, headers, body).into_response());
+      if let Ok(replay::LobRequest::Request { command }) = replay::lob_request(body_str) {
+        match command {
+          replay::LobCommand::Clob(_req) => {
+            replay_or!(
+              &state,
+              body_str,
+              Ok(replay::empty_response(r#"<CLOB CLOBContent=""/>"#))
+            )
+          }
+          replay::LobCommand::Blob(_req) => {
+            replay_or!(
+              &state,
+              body_str,
+              Ok(replay::empty_response(r#"<BLOB BLOBContent=""/>"#))
+            )
+          }
+          replay::LobCommand::Other => {}
         }
-        _ => return Ok((StatusCode::NOT_IMPLEMENTED).into_response()),
       }
+      warn!(err = %err, body = %body_str, "XML deserialization error. The server API has changed and is incompatible with the current library version. Please open an issue in the project repository and include the details below.");
+      return forward_unhandled_request(&state, body).await;
     }
   };
 
   let State(state) = state;
   let body = match request.body {
-    RequestKind::AuthenticationURLGet(_) => authentication_url_get(&state, &war_name)
+    RequestBody::AuthenticationURLGet(req) => authentication_url_get(&state, req, &war_name)
       .await
       .map(ResponseBody::AuthenticationURL)?,
-    RequestKind::ProtocolInfoGet(_) => ResponseBody::ProtocolInfo(protocol_info_get(&state).await?),
-    RequestKind::SessionInit(SessionInit {
-      alive_active_session: _,
-    }) => {
-      let debug_pipe_name = state.proxy.map_or_else(
-        || format!("debug${:010}", (0..10_000_000_000).fake::<u64>()),
-        |arc| arc.session.debug_pipe_name.clone(),
-      );
-      ResponseBody::Session(Session {
-        session_id,
-        debug_pipe_name,
-      })
-    }
-    RequestKind::Disconnect(Disconnect { session_id: _ }) => ResponseBody::Done(Done {}),
-    RequestKind::UserProfilePropertyGet(UserProfilePropertyGet {
-      ref session_id,
-      ref property_name,
-    }) => user_profile_property_get(&state, session_id, property_name)
+    RequestBody::ProtocolInfoGet(req) => protocol_info_get(&state, req).await.map(ResponseBody::ProtocolInfo)?,
+    RequestBody::SessionInit(req) => ResponseBody::Session(session_init(&state, req, session_id)),
+    RequestBody::Disconnect(req) => ResponseBody::Done(disconnect(req)),
+    RequestBody::UserProfilePropertyGet(req) => user_profile_property_get(&state, req)
       .await
       .map(ResponseBody::UserProfileProperty)?,
-    RequestKind::UserBelongsGroupCheck(UserBelongsGroupCheck {
-      ref session_id,
-      ref group_id,
-    }) => user_belongs_group_check(&state, session_id, group_id)
+    RequestBody::UserBelongsGroupCheck(req) => user_belongs_group_check(&state, req)
       .await
       .map(ResponseBody::CheckResult)?,
-    RequestKind::NovoAllowedCheck(NovoAllowedCheck { ref session_id }) => novo_allowed_check(&state, session_id)
+    RequestBody::NovoAllowedCheck(req) => novo_allowed_check(&state, req)
       .await
       .map(ResponseBody::NovoAllowedCheckResult)?,
-    RequestKind::SystemServerVersionGet(SystemServerVersionGet { ref session_id }) => {
-      system_server_version_get(&state, session_id)
-        .await
-        .map(ResponseBody::ServerInfo)?
-    }
-    RequestKind::SystemCoreInfoGet(SystemCoreInfoGet { ref session_id }) => system_core_info_get(&state, session_id)
+    RequestBody::SystemServerVersionGet(req) => system_server_version_get(&state, req)
       .await
-      .map(ResponseBody::CoreInfo)?,
-    RequestKind::SystemContextInfoGet(SystemContextInfoGet { ref session_id }) => {
-      system_context_info_get(&state, session_id)
-        .await
-        .map(ResponseBody::SystemContextInfo)?
-    }
-    RequestKind::UserInfoGet(UserInfoGet { ref session_id }) => user_info_get(&state, session_id)
+      .map(ResponseBody::ServerInfo)?,
+    RequestBody::SystemCoreInfoGet(req) => system_core_info_get(&state, req).await.map(ResponseBody::CoreInfo)?,
+    RequestBody::SystemContextInfoGet(req) => system_context_info_get(&state, req)
+      .await
+      .map(ResponseBody::SystemContextInfo)?,
+    RequestBody::UserInfoGet(req) => user_info_get(&state, req)
       .await
       .map(UserContent::Info)
       .map(ResponseBody::User)?,
-    RequestKind::SystemUserPrivilegedGet(SystemUserPrivilegedGet { ref session_id }) => {
-      system_user_privileged_get(&state, session_id)
-        .await
-        .map(UserContent::Privileged)
-        .map(ResponseBody::User)?
-    }
-    RequestKind::SystemOptionEnabledCheck(SystemOptionEnabledCheck {
-      ref session_id,
-      ref option_name,
-    }) => system_option_enabled_check(&state, session_id, option_name)
+    RequestBody::SystemUserPrivilegedGet(req) => system_user_privileged_get(&state, req)
+      .await
+      .map(UserContent::Privileged)
+      .map(ResponseBody::User)?,
+    RequestBody::SystemOptionEnabledCheck(req) => system_option_enabled_check(&state, req)
       .await
       .map(ResponseBody::OptionInfo)?,
-    RequestKind::SystemSettingsGet(SystemSettingsGet { ref session_id }) => system_settings_get(&state, session_id)
+    RequestBody::SystemSettingsGet(req) => system_settings_get(&state, req).await.map(ResponseBody::Settings)?,
+    RequestBody::SystemSettingGet(req) => system_setting_get(&state, req).await.map(ResponseBody::Setting)?,
+    RequestBody::SystemNetAddressSet(req) => system_net_address_set(&state, req).await.map(ResponseBody::Done)?,
+    RequestBody::NetworkInformationSet(req) => network_information_set(&state, req).await.map(ResponseBody::Done)?,
+    RequestBody::SystemInfoGet(req) => system_info_get(&state, req).await.map(ResponseBody::SystemInfo)?,
+    RequestBody::SystemLimitGet(req) => system_limit_get(&state, req).await.map(ResponseBody::Limit)?,
+    RequestBody::SystemContextGet(req) => system_context_get(&state, req).await.map(ResponseBody::Attribute)?,
+    RequestBody::SystemApplicationNameGet(req) => system_application_name_get(&state, req)
       .await
-      .map(ResponseBody::Settings)?,
-    RequestKind::SystemSettingGet(SystemSettingGet {
-      ref session_id,
-      ref name,
-    }) => system_setting_get(&state, session_id, name)
+      .map(ResponseBody::Application)?,
+    RequestBody::ContextInformationAvailableCheck(req) => context_information_available_check(&state, req)
       .await
-      .map(ResponseBody::Setting)?,
-    RequestKind::SystemNetAddressSet(SystemNetAddressSet {
-      ref session_id,
-      ref mac_address,
-      ref ip_address,
-    }) => system_net_address_set(
-      &state,
-      &as2mca_api::requests::SystemNetAddressSet {
-        session_id,
-        mac_address,
-        ip_address,
-      },
-    )
-    .await
-    .map(ResponseBody::Done)?,
-    RequestKind::NetworkInformationSet(NetworkInformationSet {
-      ref session_id,
-      ref client_name,
-      ref client_ip,
-      ref client_user,
-      ref module_name,
-    }) => network_information_set(
-      &state,
-      &as2mca_api::requests::NetworkInformationSet {
-        session_id,
-        client_name,
-        client_ip,
-        client_user,
-        module_name,
-      },
-    )
-    .await
-    .map(ResponseBody::Done)?,
-    RequestKind::SystemInfoGet(SystemInfoGet {
-      ref session_id,
-      ref parameter_name,
-    }) => system_info_get(&state, session_id, parameter_name)
+      .map(ResponseBody::CheckResult)?,
+    RequestBody::SystemHelpSystemInfoGet(req) => system_help_system_info_get(&state, req)
       .await
-      .map(ResponseBody::SystemInfo)?,
-    RequestKind::SystemLimitGet(SystemLimitGet {
-      ref session_id,
-      ref limit_name,
-    }) => system_limit_get(&state, session_id, limit_name)
+      .map(ResponseBody::HelpSystemInfo)?,
+    RequestBody::EmbeddedInteractionAvailableCheck(req) => embedded_interaction_available_check(&state, req)
       .await
-      .map(ResponseBody::Limit)?,
-    RequestKind::SystemContextGet(SystemContextGet {
-      ref session_id,
-      ref namespace,
-      ref attribute_name,
-    }) => system_context_get(&state, session_id, namespace, attribute_name)
+      .map(ResponseBody::CheckResult)?,
+    RequestBody::EmbeddedInteractionRequiredCheck(req) => embedded_interaction_required_check(&state, req)
       .await
-      .map(ResponseBody::Attribute)?,
-    RequestKind::SystemApplicationNameGet(SystemApplicationNameGet { ref session_id }) => {
-      system_application_name_get(&state, session_id)
-        .await
-        .map(ResponseBody::Application)?
-    }
-    RequestKind::ContextInformationAvailableCheck(ContextInformationAvailableCheck { ref session_id }) => {
-      context_information_available_check(&state, session_id)
-        .await
-        .map(ResponseBody::CheckResult)?
-    }
-    RequestKind::SystemHelpSystemInfoGet(SystemHelpSystemInfoGet { ref session_id }) => {
-      system_help_system_info_get(&state, session_id)
-        .await
-        .map(ResponseBody::HelpSystemInfo)?
-    }
-    RequestKind::EmbeddedInteractionAvailableCheck(EmbeddedInteractionAvailableCheck { ref session_id }) => {
-      embedded_interaction_available_check(&state, session_id)
-        .await
-        .map(ResponseBody::CheckResult)?
-    }
-    RequestKind::EmbeddedInteractionRequiredCheck(EmbeddedInteractionRequiredCheck { ref session_id }) => {
-      embedded_interaction_required_check(&state, session_id)
-        .await
-        .map(ResponseBody::CheckResult)?
-    }
-    RequestKind::EmbeddedInteractionGetResource(EmbeddedInteractionGetResource {
-      ref session_id,
-      ref error_response_type,
-    }) => embedded_interaction_get_resource(&state, session_id, error_response_type.as_deref())
+      .map(ResponseBody::CheckResult)?,
+    RequestBody::EmbeddedInteractionGetResource(req) => embedded_interaction_get_resource(&state, req)
       .await
       .map(ResponseBody::StreamData)?,
-    RequestKind::EmbeddedInteractionPost(EmbeddedInteractionPost {
-      ref session_id,
-      request,
-    }) => embedded_interaction_post(&state, session_id, &request.unwrap_or(String::new()))
-      .await
-      .map(ResponseBody::Done)?,
-    RequestKind::EmbeddedInteractionGet(EmbeddedInteractionGet {
-      ref session_id,
-      request,
-    }) => embedded_interaction_get(&state, session_id, &request.unwrap_or(String::new()))
+    RequestBody::EmbeddedInteractionPost(req) => {
+      embedded_interaction_post(&state, req).await.map(ResponseBody::Done)?
+    }
+    RequestBody::EmbeddedInteractionGet(req) => embedded_interaction_get(&state, req)
       .await
       .map(ResponseBody::CheckResult)?,
-    RequestKind::PipeTextGet(PipeTextGet {
-      ref session_id,
-      ref pipe_name,
-    }) => pipe_text_get(&state, session_id, pipe_name)
-      .await
-      .map(ResponseBody::PipeText)?,
-    RequestKind::DebugTextGet(DebugTextGet {
-      ref session_id,
-      ref direction,
-    }) => debug_text_get(&state, session_id, direction)
-      .await
-      .map(ResponseBody::DebugText)?,
-    RequestKind::TypesGet(TypesGet { ref session_id }) => ResponseBody::Types(types_get(&state, session_id).await?),
-    RequestKind::GuidesGet(GuidesGet { ref session_id }) => {
-      guides_get(&state, session_id).await.map(ResponseBody::Guides)?
-    }
-    RequestKind::GuidesGroupsGet(GuidesGroupsGet { ref session_id }) => guides_groups_get(&state, session_id)
-      .await
-      .map(ResponseBody::GuidesGroups)?,
-    RequestKind::ClassesGet(ClassesGet {
-      ref session_id,
-      ref class_info,
-    }) => {
-      let classes: Vec<&str> = class_info.iter().map(|c| c.class_id.as_str()).collect();
-      classes_get(&state, session_id, &classes)
-        .await
-        .map(ResponseBody::Classes)?
-    }
-    RequestKind::ClassGet(ClassGet {
-      ref session_id,
-      ref class_id,
-    }) => class_get(&state, session_id, class_id)
+    RequestBody::PipeTextGet(req) => pipe_text_get(&state, req).await.map(ResponseBody::PipeText)?,
+    RequestBody::DebugTextGet(req) => debug_text_get(&state, req).await.map(ResponseBody::DebugText)?,
+    RequestBody::TypesGet(req) => types_get(&state, req).await.map(ResponseBody::Types)?,
+    RequestBody::GuidesGet(req) => guides_get(&state, req).await.map(ResponseBody::Guides)?,
+    RequestBody::GuidesGroupsGet(req) => guides_groups_get(&state, req).await.map(ResponseBody::GuidesGroups)?,
+    RequestBody::ClassesGet(req) => classes_get(&state, req).await.map(ResponseBody::Classes)?,
+    RequestBody::ClassGet(req) => class_get(&state, req)
       .await?
       .map_or(ResponseBody::NotFound(NotFound {}), ResponseBody::Class),
-    RequestKind::ClassNeedCollectionIDCheck(ClassNeedCollectionIDCheck {
-      ref session_id,
-      ref class_id,
-    }) => class_need_collection_id_check(&state, session_id, class_id)
+    RequestBody::ClassNeedCollectionIDCheck(req) => class_need_collection_id_check(&state, req)
       .await
       .map(ResponseBody::CheckResult)?,
-    RequestKind::ClassChildrenGet(ClassChildrenGet {
-      ref session_id,
-      ref class_id,
-    }) => class_children_get(&state, session_id, class_id)
-      .await
-      .map(ResponseBody::ChildClasses)?,
-    RequestKind::ClassStatesGet(ClassStatesGet {
-      ref session_id,
-      ref class_id,
-    }) => class_states_get(&state, session_id, class_id)
-      .await
-      .map(ResponseBody::States)?,
-    RequestKind::ClassTransitionsGet(ClassTransitionsGet {
-      ref session_id,
-      ref class_id,
-    }) => class_transitions_get(&state, session_id, class_id)
+    RequestBody::ClassChildrenGet(req) => class_children_get(&state, req).await.map(ResponseBody::ChildClasses)?,
+    RequestBody::ClassStatesGet(req) => class_states_get(&state, req).await.map(ResponseBody::States)?,
+    RequestBody::ClassTransitionsGet(req) => class_transitions_get(&state, req)
       .await
       .map(ResponseBody::Transitions)?,
-    RequestKind::ClassViewsGet(ClassViewsGet {
-      ref session_id,
-      ref class_id,
-    }) => class_views_get(&state, session_id, class_id)
-      .await
-      .map(ResponseBody::Views)?,
-    RequestKind::ClassMethodsGet(ClassMethodsGet {
-      ref session_id,
-      ref class_id,
-    }) => class_methods_get(&state, session_id, class_id)
-      .await
-      .map(ResponseBody::Methods)?,
-    RequestKind::ViewColumnsGet(ViewColumnsGet {
-      ref session_id,
-      view_id,
-    }) => view_columns_get(&state, session_id, view_id)
-      .await
-      .map(ResponseBody::Columns)?,
-    RequestKind::ViewDataGetCancelable(ViewDataGetCancelable {
-      ref session_id,
-      ref view_short_name,
-      ref class_id,
-      ref hint,
-      allow_timestamp_milliseconds,
-      rows_limit,
-      additional_filter_bind,
-      object_filter,
-      user_filter,
-    }) => view_data_get_cancelable(
-      &state,
-      &as2mca_api::requests::ViewDataGetCancelable {
-        session_id,
-        view_short_name,
-        class_id,
-        hint,
-        allow_timestamp_milliseconds,
-        rows_limit,
-        additional_filter_bind: additional_filter_bind
-          .as_ref()
-          .map(|f| as2mca_api::requests::AdditionalFilterBind { clause: &f.clause }),
-        object_filter: object_filter.map(|f| as2mca_api::requests::ObjectFilter { object_id: f.object_id }),
-        user_filter: user_filter.as_ref().map(|f| as2mca_api::requests::UserFilter {
-          extra_filter: f.extra_filter.as_deref(),
-          filters: f.filters.iter().map(Filter::into_requests).collect(),
-        }),
-      },
-    )
-    .await
-    .map(ResponseBody::ViewData)?,
-    RequestKind::ObjectClassAndArchiveKeyGet(ObjectClassAndArchiveKeyGet {
-      ref session_id,
-      object_id,
-      ref base_class_id,
-    }) => object_class_and_archive_key_get(&state, session_id, object_id, base_class_id)
+    RequestBody::ClassViewsGet(req) => class_views_get(&state, req).await.map(ResponseBody::Views)?,
+    RequestBody::ClassMethodsGet(req) => class_methods_get(&state, req).await.map(ResponseBody::Methods)?,
+    RequestBody::ViewColumnsGet(req) => view_columns_get(&state, req).await.map(ResponseBody::Columns)?,
+    RequestBody::ViewDataGetCancelable(req) => {
+      if let Some(response) = replay::exchange(&state, body_str).await? {
+        return Ok(response);
+      }
+      let Some(data) = legacy_view_data(&state, &req.as_borrowed())? else {
+        return Ok(replay::empty_response("<ViewData/>"));
+      };
+      ResponseBody::ViewData(data)
+    }
+    RequestBody::ViewDataGet(_) => replay_or!(&state, body_str, Ok(replay::empty_response("<Rows/>"))),
+    RequestBody::ViewDataCountGet(_) => replay_or!(&state, body_str, Ok(replay::empty_response("<Count/>"))),
+    RequestBody::ViewDataCountGetCancelable(_) => {
+      replay_or!(&state, body_str, Ok(replay::empty_response("<CountCancelable/>")))
+    }
+    RequestBody::ViewDataStatisticsOnColumnGet(_) => {
+      replay_or!(&state, body_str, Ok(replay::empty_response("<StatisticsOnColumn/>")))
+    }
+    RequestBody::ViewDataStatisticsOnColumnGetCancelable(_) => {
+      replay_or!(
+        &state,
+        body_str,
+        Ok(replay::empty_response("<StatisticsOnColumnCancelable/>"))
+      )
+    }
+    RequestBody::ViewDataSumColumnsGet(_) => {
+      replay_or!(&state, body_str, Ok(replay::empty_response("<Rows/>")))
+    }
+    RequestBody::ViewDataSumColumnsGetCancelable(_) => {
+      replay_or!(&state, body_str, Ok(replay::empty_response("<ViewData/>")))
+    }
+    RequestBody::ViewDataJobPing(_)
+    | RequestBody::ViewDataJobDelete(_)
+    | RequestBody::ViewDataCountJobPing(_)
+    | RequestBody::ViewDataStatisticsOnColumnJobPing(_) => replay_or!(&state, body_str, replay::missing_job()),
+    RequestBody::ObjectStatesHistoryGet(_) => {
+      replay_or!(&state, body_str, Ok(replay::empty_response("<StatesHistory/>")))
+    }
+    RequestBody::ObjectValuesHistoryGet(_) => {
+      replay_or!(&state, body_str, Ok(replay::empty_response("<ValuesHistory/>")))
+    }
+    RequestBody::ObjectClassAndArchiveKeyGet(req) => object_class_and_archive_key_get(&state, req)
       .await
       .map(ResponseBody::ObjectClassAndArchiveKey)?,
-    RequestKind::ObjectBackwardReferencesGet(ObjectBackwardReferencesGet {
-      ref session_id,
-      object_id,
-      ref class_id,
-    }) => object_backward_references_get(&state, session_id, object_id, class_id)
+    RequestBody::ObjectBackwardReferencesGet(req) => object_backward_references_get(&state, req)
       .await
       .map(ResponseBody::BackwardReferences)?,
-    RequestKind::ObjectsLock(ObjectsLock {
-      ref session_id,
-      ref objects,
-    }) => {
-      let objects: Vec<as2mca_api::requests::Object<'_>> = objects
-        .iter()
-        .map(|o| as2mca_api::requests::Object {
-          id: o.id,
-          class_id: o.class_id.as_str(),
-        })
-        .collect();
-      objects_lock(&state, session_id, &objects)
-        .await
-        .map(ResponseBody::LockResult)?
-    }
-    RequestKind::ObjectsUnlock(ObjectsUnlock {
-      ref session_id,
-      clear_all_locks,
-    }) => objects_unlock(&state, session_id, clear_all_locks)
-      .await
-      .map(ResponseBody::Done)?,
-    RequestKind::MethodParametersGet(MethodParametersGet {
-      ref session_id,
-      method_id,
-    }) => method_parameters_get(&state, session_id, method_id)
+    RequestBody::ObjectsLock(req) => objects_lock(&state, req).await.map(ResponseBody::LockResult)?,
+    RequestBody::ObjectsUnlock(req) => objects_unlock(&state, req).await.map(ResponseBody::Done)?,
+    RequestBody::MethodParametersGet(req) => method_parameters_get(&state, req)
       .await
       .map(ResponseBody::MethodParameters)?,
-    RequestKind::MethodVariablesGet(MethodVariablesGet {
-      ref session_id,
-      method_id,
-    }) => method_variables_get(&state, session_id, method_id)
+    RequestBody::MethodVariablesGet(req) => method_variables_get(&state, req)
       .await
       .map(ResponseBody::MethodVariables)?,
-    RequestKind::MethodControlsGet(MethodControlsGet {
-      ref session_id,
-      form_id,
-    }) => method_controls_get(&state, session_id, form_id)
-      .await
-      .map(ResponseBody::Controls)?,
-    RequestKind::MethodClientScriptGet(MethodClientScriptGet {
-      ref session_id,
-      method_id,
-    }) => method_client_script_get(&state, session_id, method_id)
+    RequestBody::MethodControlsGet(req) => method_controls_get(&state, req).await.map(ResponseBody::Controls)?,
+    RequestBody::MethodClientScriptGet(req) => method_client_script_get(&state, req)
       .await
       .map(ResponseBody::ClientScript)?,
-    RequestKind::MethodBegin(MethodBegin {
-      ref session_id,
-      method_id,
-    }) => method_begin(&state, session_id, method_id)
-      .await
-      .map(ResponseBody::MethodFrame)?,
-    RequestKind::MethodEnd(MethodEnd {
-      ref session_id,
-      frame_id,
-    }) => method_end(&state, session_id, frame_id)
-      .await
-      .map(ResponseBody::MethodFrame)?,
-    RequestKind::MethodValidateDefault(method) => method_validate_default(&state, &method.into_requests())
-      .await
-      .map(ResponseBody::Validate)?,
-    RequestKind::MethodValidate(method) => method_validate(&state, &method.into_requests())
-      .await
-      .map(ResponseBody::Validate)?,
-    RequestKind::MethodExecute(method) => method_execute(&state, &method.into_requests())
-      .await
-      .map(ResponseBody::Result)?,
+    RequestBody::MethodBegin(req) => method_begin(&state, req).await.map(ResponseBody::MethodFrame)?,
+    RequestBody::MethodEnd(req) => method_end(&state, req).await.map(ResponseBody::MethodFrame)?,
+    RequestBody::MethodValidateDefault(req) => {
+      method_validate_default(&state, req).await.map(ResponseBody::Validate)?
+    }
+    RequestBody::MethodValidate(req) => method_validate(&state, req).await.map(ResponseBody::Validate)?,
+    RequestBody::MethodExecute(req) => method_execute(&state, req).await.map(ResponseBody::Result)?,
+    _ => return forward_unhandled_request(&state, body).await,
   };
 
   let data = ResponseXML { body };
@@ -451,12 +249,39 @@ pub async fn api(
   Ok((StatusCode::OK, headers, body).into_response())
 }
 
+async fn forward_unhandled_request(state: &AppState, body: Bytes) -> Result<Response<Body>, Error> {
+  let Some(client) = &state.proxy else {
+    return Ok(StatusCode::NOT_IMPLEMENTED.into_response());
+  };
+
+  let url = client.base_url.join("api")?;
+  let body = client
+    .reqwest
+    .post(url)
+    .body(body)
+    .send()
+    .await?
+    .error_for_status()?
+    .bytes()
+    .await?;
+
+  let mut headers = HeaderMap::new();
+  headers.insert(CONTENT_TYPE, "text/xml; charset=utf-8".parse()?);
+  headers.insert(CONTENT_LENGTH, body.len().to_string().parse()?);
+
+  Ok((StatusCode::OK, headers, body).into_response())
+}
+
 /// # Errors
 pub async fn not_found() -> Result<Response<Body>, Error> {
   Err(Error::PageNotFound)
 }
 
-async fn authentication_url_get(state: &AppState, war_name: &str) -> Result<AuthenticationURL, Error> {
+async fn authentication_url_get(
+  state: &AppState,
+  _req: owned::AuthenticationURLGet,
+  war_name: &str,
+) -> Result<AuthenticationURL, Error> {
   cached(
     state,
     &["authentication_url_get"],
@@ -471,7 +296,7 @@ async fn authentication_url_get(state: &AppState, war_name: &str) -> Result<Auth
   .await
 }
 
-async fn protocol_info_get(state: &AppState) -> Result<ProtocolInfo, Error> {
+async fn protocol_info_get(state: &AppState, _req: owned::ProtocolInfoGet) -> Result<ProtocolInfo, Error> {
   cached(
     state,
     &["protocol_info_get"],
@@ -486,16 +311,33 @@ async fn protocol_info_get(state: &AppState) -> Result<ProtocolInfo, Error> {
   .await
 }
 
+fn session_init(state: &AppState, _req: owned::SessionInit, session_id: String) -> Session {
+  let debug_pipe_name = state.proxy.as_ref().map_or_else(
+    || format!("debug${:010}", (0..10_000_000_000).fake::<u64>()),
+    |client| client.session.debug_pipe_name.clone(),
+  );
+  Session {
+    session_id,
+    debug_pipe_name,
+  }
+}
+
+fn disconnect(_req: owned::Disconnect) -> Done {
+  Done {}
+}
+
 async fn user_profile_property_get(
   state: &AppState,
-  session_id: &str,
-  property_name: &str,
+  req: owned::UserProfilePropertyGet,
 ) -> Result<UserProfileProperty, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["user_profile_property_get", property_name],
+    &["user_profile_property_get", req.property_name],
     move |client| async move {
-      let value = client.user_profile_property_get(session_id, property_name).await?;
+      let value = client
+        .user_profile_property_get(req.session_id, req.property_name)
+        .await?;
       Ok(UserProfileProperty { value })
     },
     || UserProfileProperty { value: String::new() },
@@ -503,12 +345,13 @@ async fn user_profile_property_get(
   .await
 }
 
-async fn user_belongs_group_check(state: &AppState, session_id: &str, group_id: &str) -> Result<CheckResult, Error> {
+async fn user_belongs_group_check(state: &AppState, req: owned::UserBelongsGroupCheck) -> Result<CheckResult, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["user_belongs_group_check", group_id],
+    &["user_belongs_group_check", req.group_id],
     move |client| async move {
-      let value = client.user_belongs_group_check(session_id, group_id).await?;
+      let value = client.user_belongs_group_check(req.session_id, req.group_id).await?;
       Ok(CheckResult { value })
     },
     || CheckResult { value: String::new() },
@@ -516,12 +359,13 @@ async fn user_belongs_group_check(state: &AppState, session_id: &str, group_id: 
   .await
 }
 
-async fn novo_allowed_check(state: &AppState, session_id: &str) -> Result<NovoAllowedCheckResult, Error> {
+async fn novo_allowed_check(state: &AppState, req: owned::NovoAllowedCheck) -> Result<NovoAllowedCheckResult, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["novo_allowed_check"],
     move |client| async move {
-      let value = client.novo_allowed_check(session_id).await?;
+      let value = client.novo_allowed_check(req.session_id).await?;
       Ok(NovoAllowedCheckResult { value })
     },
     || NovoAllowedCheckResult { value: true },
@@ -529,12 +373,13 @@ async fn novo_allowed_check(state: &AppState, session_id: &str) -> Result<NovoAl
   .await
 }
 
-async fn system_server_version_get(state: &AppState, session_id: &str) -> Result<ServerInfo, Error> {
+async fn system_server_version_get(state: &AppState, req: owned::SystemServerVersionGet) -> Result<ServerInfo, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["system_server_version_get"],
     move |client| async move {
-      let version = client.system_server_version_get(session_id).await?;
+      let version = client.system_server_version_get(req.session_id).await?;
       Ok(ServerInfo { version })
     },
     || ServerInfo {
@@ -544,7 +389,8 @@ async fn system_server_version_get(state: &AppState, session_id: &str) -> Result
   .await
 }
 
-async fn system_core_info_get(state: &AppState, session_id: &str) -> Result<CoreInfo, Error> {
+async fn system_core_info_get(state: &AppState, req: owned::SystemCoreInfoGet) -> Result<CoreInfo, Error> {
+  let req = req.as_borrowed();
   let aswar_date = DateTime::parse_from_str(COMMIT_DATE, "%Y-%m-%d %H:%M:%S %:z")?
     .format("%d/%m/%Y %H:%M:%S")
     .to_string();
@@ -552,7 +398,7 @@ async fn system_core_info_get(state: &AppState, session_id: &str) -> Result<Core
   cached(
     state,
     &["system_core_info_get"],
-    move |client| async move { client.system_core_info_get(session_id).await },
+    move |client| async move { client.system_core_info_get(req.session_id).await },
     move || CoreInfo {
       auditor: COMMIT_AUTHOR.to_string(),
       owner: COMMIT_AUTHOR.to_string(),
@@ -566,11 +412,15 @@ async fn system_core_info_get(state: &AppState, session_id: &str) -> Result<Core
   .await
 }
 
-async fn system_context_info_get(state: &AppState, session_id: &str) -> Result<SystemContextInfo, Error> {
+async fn system_context_info_get(
+  state: &AppState,
+  req: owned::SystemContextInfoGet,
+) -> Result<SystemContextInfo, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["system_context_info_get"],
-    move |client| async move { client.system_context_info_get(session_id).await },
+    move |client| async move { client.system_context_info_get(req.session_id).await },
     || SystemContextInfo {
       system_date: Local::now().format("%d/%m/%Y").to_string(),
       system_name: PROJECT_NAME.to_owned(),
@@ -580,11 +430,12 @@ async fn system_context_info_get(state: &AppState, session_id: &str) -> Result<S
   .await
 }
 
-async fn user_info_get(state: &AppState, session_id: &str) -> Result<User, Error> {
+async fn user_info_get(state: &AppState, req: owned::UserInfoGet) -> Result<User, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["user_info_get"],
-    move |client| async move { client.user_info_get(session_id).await },
+    move |client| async move { client.user_info_get(req.session_id).await },
     || User {
       short_name: "TEST".to_owned(),
       name: "Тест Тест Тестович".to_owned(),
@@ -594,12 +445,16 @@ async fn user_info_get(state: &AppState, session_id: &str) -> Result<User, Error
   .await
 }
 
-async fn system_user_privileged_get(state: &AppState, session_id: &str) -> Result<UserPrivileged, Error> {
+async fn system_user_privileged_get(
+  state: &AppState,
+  req: owned::SystemUserPrivilegedGet,
+) -> Result<UserPrivileged, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["system_user_privileged_get"],
     move |client| async move {
-      let is_privileged = client.system_user_privileged_get(session_id).await?;
+      let is_privileged = client.system_user_privileged_get(req.session_id).await?;
       Ok(UserPrivileged { is_privileged })
     },
     || UserPrivileged { is_privileged: true },
@@ -609,14 +464,16 @@ async fn system_user_privileged_get(state: &AppState, session_id: &str) -> Resul
 
 async fn system_option_enabled_check(
   state: &AppState,
-  session_id: &str,
-  option_name: &str,
+  req: owned::SystemOptionEnabledCheck,
 ) -> Result<OptionInfo, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["system_option_enabled_check", option_name],
+    &["system_option_enabled_check", req.option_name],
     move |client| async move {
-      let enabled = client.system_option_enabled_check(session_id, option_name).await?;
+      let enabled = client
+        .system_option_enabled_check(req.session_id, req.option_name)
+        .await?;
       Ok(OptionInfo { enabled })
     },
     || OptionInfo { enabled: false },
@@ -624,12 +481,13 @@ async fn system_option_enabled_check(
   .await
 }
 
-async fn system_settings_get(state: &AppState, session_id: &str) -> Result<Settings, Error> {
+async fn system_settings_get(state: &AppState, req: owned::SystemSettingsGet) -> Result<Settings, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["system_settings_get"],
     move |client| async move {
-      let body = client.system_settings_get(session_id).await?;
+      let body = client.system_settings_get(req.session_id).await?;
       Ok(Settings { body })
     },
     || Settings { body: vec![] },
@@ -637,51 +495,47 @@ async fn system_settings_get(state: &AppState, session_id: &str) -> Result<Setti
   .await
 }
 
-async fn system_setting_get(state: &AppState, session_id: &str, name: &str) -> Result<Setting, Error> {
+async fn system_setting_get(state: &AppState, req: owned::SystemSettingGet) -> Result<Setting, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["system_setting_get", name],
+    &["system_setting_get", req.name],
     move |client| async move {
-      let value = client.system_setting_get(session_id, name).await?;
+      let value = client.system_setting_get(req.session_id, req.name).await?;
       Ok(Setting {
-        name: name.to_owned(),
+        name: req.name.to_owned(),
         value,
       })
     },
     move || Setting {
-      name: name.to_owned(),
+      name: req.name.to_owned(),
       value: None,
     },
   )
   .await
 }
 
-async fn system_net_address_set(
-  state: &AppState,
-  req: &as2mca_api::requests::SystemNetAddressSet<'_>,
-) -> Result<Done, Error> {
+async fn system_net_address_set(state: &AppState, req: owned::SystemNetAddressSet) -> Result<Done, Error> {
   if let Some(client) = &state.proxy {
-    client.as2mca.system_net_address_set(req).await?;
+    client.as2mca.system_net_address_set(&req.as_borrowed()).await?;
   }
   Ok(Done {})
 }
 
-async fn network_information_set(
-  state: &AppState,
-  req: &as2mca_api::requests::NetworkInformationSet<'_>,
-) -> Result<Done, Error> {
+async fn network_information_set(state: &AppState, req: owned::NetworkInformationSet) -> Result<Done, Error> {
   if let Some(client) = &state.proxy {
-    client.as2mca.network_information_set(req).await?;
+    client.as2mca.network_information_set(&req.as_borrowed()).await?;
   }
   Ok(Done {})
 }
 
-async fn system_info_get(state: &AppState, session_id: &str, parameter_name: &str) -> Result<SystemInfo, Error> {
+async fn system_info_get(state: &AppState, req: owned::SystemInfoGet) -> Result<SystemInfo, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["system_info_get", parameter_name],
+    &["system_info_get", req.parameter_name],
     move |client| async move {
-      let value = client.system_info_get(session_id, parameter_name).await?;
+      let value = client.system_info_get(req.session_id, req.parameter_name).await?;
       Ok(SystemInfo { value })
     },
     || SystemInfo { value: None },
@@ -689,12 +543,13 @@ async fn system_info_get(state: &AppState, session_id: &str, parameter_name: &st
   .await
 }
 
-async fn system_limit_get(state: &AppState, session_id: &str, limit_name: &str) -> Result<Limit, Error> {
+async fn system_limit_get(state: &AppState, req: owned::SystemLimitGet) -> Result<Limit, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["system_limit_get", limit_name],
+    &["system_limit_get", req.limit_name],
     move |client| async move {
-      let value = client.system_limit_get(session_id, limit_name).await?;
+      let value = client.system_limit_get(req.session_id, req.limit_name).await?;
       Ok(Limit { value })
     },
     || Limit { value: String::new() },
@@ -702,17 +557,15 @@ async fn system_limit_get(state: &AppState, session_id: &str, limit_name: &str) 
   .await
 }
 
-async fn system_context_get(
-  state: &AppState,
-  session_id: &str,
-  namespace: &str,
-  attribute_name: &str,
-) -> Result<Attribute, Error> {
+async fn system_context_get(state: &AppState, req: owned::SystemContextGet) -> Result<Attribute, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["system_context_get", namespace, attribute_name],
+    &["system_context_get", req.namespace, req.attribute_name],
     move |client| async move {
-      let value = client.system_context_get(session_id, namespace, attribute_name).await?;
+      let value = client
+        .system_context_get(req.session_id, req.namespace, req.attribute_name)
+        .await?;
       Ok(Attribute { value })
     },
     || Attribute { value: None },
@@ -720,12 +573,16 @@ async fn system_context_get(
   .await
 }
 
-async fn system_application_name_get(state: &AppState, session_id: &str) -> Result<Application, Error> {
+async fn system_application_name_get(
+  state: &AppState,
+  req: owned::SystemApplicationNameGet,
+) -> Result<Application, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["system_application_name_get"],
     move |client| async move {
-      let name = client.system_application_name_get(session_id).await?;
+      let name = client.system_application_name_get(req.session_id).await?;
       Ok(Application { name })
     },
     || Application {
@@ -735,12 +592,16 @@ async fn system_application_name_get(state: &AppState, session_id: &str) -> Resu
   .await
 }
 
-async fn context_information_available_check(state: &AppState, session_id: &str) -> Result<CheckResult, Error> {
+async fn context_information_available_check(
+  state: &AppState,
+  req: owned::ContextInformationAvailableCheck,
+) -> Result<CheckResult, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["context_information_available_check"],
     move |client| async move {
-      let value = client.context_information_available_check(session_id).await?;
+      let value = client.context_information_available_check(req.session_id).await?;
       Ok(CheckResult { value })
     },
     || CheckResult { value: String::new() },
@@ -748,12 +609,16 @@ async fn context_information_available_check(state: &AppState, session_id: &str)
   .await
 }
 
-async fn system_help_system_info_get(state: &AppState, session_id: &str) -> Result<HelpSystemInfo, Error> {
+async fn system_help_system_info_get(
+  state: &AppState,
+  req: owned::SystemHelpSystemInfoGet,
+) -> Result<HelpSystemInfo, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["system_help_system_info_get"],
     move |client| async move {
-      let items_count = client.system_help_system_info_get(session_id).await?;
+      let items_count = client.system_help_system_info_get(req.session_id).await?;
       Ok(HelpSystemInfo { items_count })
     },
     || HelpSystemInfo { items_count: 0 },
@@ -761,12 +626,16 @@ async fn system_help_system_info_get(state: &AppState, session_id: &str) -> Resu
   .await
 }
 
-async fn embedded_interaction_available_check(state: &AppState, session_id: &str) -> Result<CheckResult, Error> {
+async fn embedded_interaction_available_check(
+  state: &AppState,
+  req: owned::EmbeddedInteractionAvailableCheck,
+) -> Result<CheckResult, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["embedded_interaction_available_check"],
     move |client| async move {
-      let value = client.embedded_interaction_available_check(session_id).await?;
+      let value = client.embedded_interaction_available_check(req.session_id).await?;
       Ok(CheckResult { value })
     },
     || CheckResult { value: String::new() },
@@ -774,12 +643,16 @@ async fn embedded_interaction_available_check(state: &AppState, session_id: &str
   .await
 }
 
-async fn embedded_interaction_required_check(state: &AppState, session_id: &str) -> Result<CheckResult, Error> {
+async fn embedded_interaction_required_check(
+  state: &AppState,
+  req: owned::EmbeddedInteractionRequiredCheck,
+) -> Result<CheckResult, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["embedded_interaction_required_check"],
     move |client| async move {
-      let value = client.embedded_interaction_required_check(session_id).await?;
+      let value = client.embedded_interaction_required_check(req.session_id).await?;
       Ok(CheckResult { value })
     },
     || CheckResult { value: String::new() },
@@ -789,11 +662,11 @@ async fn embedded_interaction_required_check(state: &AppState, session_id: &str)
 
 async fn embedded_interaction_get_resource(
   state: &AppState,
-  session_id: &str,
-  error_response_type: Option<&str>,
+  req: owned::EmbeddedInteractionGetResource,
 ) -> Result<StreamData, Error> {
+  let req = req.as_borrowed();
   let mut tags = vec!["embedded_interaction_get_resource"];
-  if let Some(err) = error_response_type {
+  if let Some(err) = req.error_response_type {
     tags.push(err);
   }
 
@@ -802,7 +675,7 @@ async fn embedded_interaction_get_resource(
     &tags,
     move |client| async move {
       let url = client
-        .embedded_interaction_get_resource(session_id, error_response_type)
+        .embedded_interaction_get_resource(req.session_id, req.error_response_type)
         .await?;
       Ok(StreamData { url })
     },
@@ -811,19 +684,25 @@ async fn embedded_interaction_get_resource(
   .await
 }
 
-async fn embedded_interaction_post(state: &AppState, session_id: &str, request: &str) -> Result<Done, Error> {
+async fn embedded_interaction_post(state: &AppState, req: owned::EmbeddedInteractionPost) -> Result<Done, Error> {
   if let Some(client) = &state.proxy {
-    client.as2mca.embedded_interaction_post(session_id, request).await?;
+    client
+      .as2mca
+      .embedded_interaction_post(&req.session_id, req.request.as_deref().unwrap_or_default())
+      .await?;
   }
   Ok(Done {})
 }
 
-async fn embedded_interaction_get(state: &AppState, session_id: &str, request: &str) -> Result<CheckResult, Error> {
+async fn embedded_interaction_get(state: &AppState, req: owned::EmbeddedInteractionGet) -> Result<CheckResult, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["embedded_interaction_get"],
     move |client| async move {
-      let value = client.embedded_interaction_get(session_id, request).await?;
+      let value = client
+        .embedded_interaction_get(req.session_id, req.request.unwrap_or_default())
+        .await?;
       Ok(CheckResult { value })
     },
     || CheckResult { value: String::new() },
@@ -831,12 +710,13 @@ async fn embedded_interaction_get(state: &AppState, session_id: &str, request: &
   .await
 }
 
-async fn debug_text_get(state: &AppState, session_id: &str, direction: &str) -> Result<DebugText, Error> {
+async fn debug_text_get(state: &AppState, req: owned::DebugTextGet) -> Result<DebugText, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["debug_text_get", direction],
+    &["debug_text_get", req.direction],
     move |client| async move {
-      let value = client.debug_text_get(session_id, direction).await?;
+      let value = client.debug_text_get(req.session_id, req.direction).await?;
       Ok(DebugText { value })
     },
     || DebugText { value: String::new() },
@@ -844,12 +724,13 @@ async fn debug_text_get(state: &AppState, session_id: &str, direction: &str) -> 
   .await
 }
 
-async fn pipe_text_get(state: &AppState, session_id: &str, pipe_name: &str) -> Result<PipeText, Error> {
+async fn pipe_text_get(state: &AppState, req: owned::PipeTextGet) -> Result<PipeText, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["pipe_text_get"],
     move |client| async move {
-      let value = client.pipe_text_get(session_id, pipe_name).await?;
+      let value = client.pipe_text_get(req.session_id, req.pipe_name).await?;
       Ok(PipeText { value })
     },
     || PipeText { value: String::new() },
@@ -857,12 +738,13 @@ async fn pipe_text_get(state: &AppState, session_id: &str, pipe_name: &str) -> R
   .await
 }
 
-async fn types_get(state: &AppState, session_id: &str) -> Result<Types, Error> {
+async fn types_get(state: &AppState, req: owned::TypesGet) -> Result<Types, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["types_get"],
     move |client| async move {
-      let body = client.types_get(session_id).await?;
+      let body = client.types_get(req.session_id).await?;
       Ok(Types { body })
     },
     || Types { body: vec![] },
@@ -870,12 +752,13 @@ async fn types_get(state: &AppState, session_id: &str) -> Result<Types, Error> {
   .await
 }
 
-async fn guides_get(state: &AppState, session_id: &str) -> Result<Guides, Error> {
+async fn guides_get(state: &AppState, req: owned::GuidesGet) -> Result<Guides, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["guides_get"],
     move |client| async move {
-      let body = client.guides_get(session_id).await?;
+      let body = client.guides_get(req.session_id).await?;
       Ok(Guides { body })
     },
     || Guides { body: vec![] },
@@ -883,12 +766,13 @@ async fn guides_get(state: &AppState, session_id: &str) -> Result<Guides, Error>
   .await
 }
 
-async fn guides_groups_get(state: &AppState, session_id: &str) -> Result<GuidesGroups, Error> {
+async fn guides_groups_get(state: &AppState, req: owned::GuidesGroupsGet) -> Result<GuidesGroups, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
     &["guides_groups_get"],
     move |client| async move {
-      let body = client.guides_groups_get(session_id).await?;
+      let body = client.guides_groups_get(req.session_id).await?;
       Ok(GuidesGroups { body })
     },
     || GuidesGroups { body: vec![] },
@@ -896,15 +780,16 @@ async fn guides_groups_get(state: &AppState, session_id: &str) -> Result<GuidesG
   .await
 }
 
-async fn classes_get(state: &AppState, session_id: &str, classes: &[&str]) -> Result<Classes, Error> {
-  let base_tags: &[&str] = &["classes_get"];
-  let tags = [base_tags, classes].concat();
+async fn classes_get(state: &AppState, req: owned::ClassesGet) -> Result<Classes, Error> {
+  let req = &req.as_borrowed();
+  let mut tags = vec!["classes_get"];
+  tags.extend(req.class_info.iter().map(|class| class.class_id));
 
   cached(
     state,
     &tags,
     move |client| async move {
-      let body = client.classes_get(session_id, classes).await?;
+      let body = client.classes_get(req).await?;
       Ok(Classes { body })
     },
     || Classes { body: vec![] },
@@ -912,11 +797,12 @@ async fn classes_get(state: &AppState, session_id: &str, classes: &[&str]) -> Re
   .await
 }
 
-async fn class_get(state: &AppState, session_id: &str, class_id: &str) -> Result<Option<Class>, Error> {
+async fn class_get(state: &AppState, req: owned::ClassGet) -> Result<Option<Class>, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["class_get", class_id],
-    move |client| async move { client.class_get(session_id, class_id).await },
+    &["class_get", req.class_id],
+    move |client| async move { client.class_get(req.session_id, req.class_id).await },
     || None::<Class>,
   )
   .await
@@ -924,14 +810,16 @@ async fn class_get(state: &AppState, session_id: &str, class_id: &str) -> Result
 
 async fn class_need_collection_id_check(
   state: &AppState,
-  session_id: &str,
-  class_id: &str,
+  req: owned::ClassNeedCollectionIDCheck,
 ) -> Result<CheckResult, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["class_need_collection_id_check", class_id],
+    &["class_need_collection_id_check", req.class_id],
     move |client| async move {
-      let value = client.class_need_collection_id_check(session_id, class_id).await?;
+      let value = client
+        .class_need_collection_id_check(req.session_id, req.class_id)
+        .await?;
       Ok(CheckResult { value })
     },
     || CheckResult { value: String::new() },
@@ -939,12 +827,13 @@ async fn class_need_collection_id_check(
   .await
 }
 
-async fn class_children_get(state: &AppState, session_id: &str, class_id: &str) -> Result<ChildClasses, Error> {
+async fn class_children_get(state: &AppState, req: owned::ClassChildrenGet) -> Result<ChildClasses, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["class_children_get", class_id],
+    &["class_children_get", req.class_id],
     move |client| async move {
-      let child_classes = client.class_children_get(session_id, class_id).await?;
+      let child_classes = client.class_children_get(req.session_id, req.class_id).await?;
       Ok(ChildClasses { child_classes })
     },
     || ChildClasses { child_classes: vec![] },
@@ -952,12 +841,13 @@ async fn class_children_get(state: &AppState, session_id: &str, class_id: &str) 
   .await
 }
 
-async fn class_states_get(state: &AppState, session_id: &str, class_id: &str) -> Result<States, Error> {
+async fn class_states_get(state: &AppState, req: owned::ClassStatesGet) -> Result<States, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["class_states_get", class_id],
+    &["class_states_get", req.class_id],
     move |client| async move {
-      let states = client.class_states_get(session_id, class_id).await?;
+      let states = client.class_states_get(req.session_id, req.class_id).await?;
       Ok(States { states })
     },
     || States { states: vec![] },
@@ -965,12 +855,13 @@ async fn class_states_get(state: &AppState, session_id: &str, class_id: &str) ->
   .await
 }
 
-async fn class_transitions_get(state: &AppState, session_id: &str, class_id: &str) -> Result<Transitions, Error> {
+async fn class_transitions_get(state: &AppState, req: owned::ClassTransitionsGet) -> Result<Transitions, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["class_transitions_get", class_id],
+    &["class_transitions_get", req.class_id],
     move |client| async move {
-      let transitions = client.class_transitions_get(session_id, class_id).await?;
+      let transitions = client.class_transitions_get(req.session_id, req.class_id).await?;
       Ok(Transitions { transitions })
     },
     || Transitions { transitions: vec![] },
@@ -978,12 +869,13 @@ async fn class_transitions_get(state: &AppState, session_id: &str, class_id: &st
   .await
 }
 
-async fn class_methods_get(state: &AppState, session_id: &str, class_id: &str) -> Result<Methods, Error> {
+async fn class_methods_get(state: &AppState, req: owned::ClassMethodsGet) -> Result<Methods, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["class_methods_get", class_id],
+    &["class_methods_get", req.class_id],
     move |client| async move {
-      let body = client.class_methods_get(session_id, class_id).await?;
+      let body = client.class_methods_get(req.session_id, req.class_id).await?;
       Ok(Methods { body })
     },
     || Methods { body: vec![] },
@@ -991,12 +883,13 @@ async fn class_methods_get(state: &AppState, session_id: &str, class_id: &str) -
   .await
 }
 
-async fn class_views_get(state: &AppState, session_id: &str, class_id: &str) -> Result<Views, Error> {
+async fn class_views_get(state: &AppState, req: owned::ClassViewsGet) -> Result<Views, Error> {
+  let req = req.as_borrowed();
   cached(
     state,
-    &["class_views_get", class_id],
+    &["class_views_get", req.class_id],
     move |client| async move {
-      let body = client.class_views_get(session_id, class_id).await?;
+      let body = client.class_views_get(req.session_id, req.class_id).await?;
       Ok(Views { body })
     },
     || Views { body: vec![] },
@@ -1004,14 +897,15 @@ async fn class_views_get(state: &AppState, session_id: &str, class_id: &str) -> 
   .await
 }
 
-async fn view_columns_get(state: &AppState, session_id: &str, view_id: i64) -> Result<Columns, Error> {
-  let view_id_tag = view_id.to_string();
+async fn view_columns_get(state: &AppState, req: owned::ViewColumnsGet) -> Result<Columns, Error> {
+  let req = req.as_borrowed();
+  let view_id_tag = req.view_id.to_string();
 
   cached(
     state,
     &["view_columns_get", &view_id_tag],
     move |client| async move {
-      let body = client.view_columns_get(session_id, view_id).await?;
+      let body = client.view_columns_get(req.session_id, req.view_id).await?;
       Ok(Columns { body })
     },
     || Columns { body: vec![] },
@@ -1019,11 +913,44 @@ async fn view_columns_get(state: &AppState, session_id: &str, view_id: i64) -> R
   .await
 }
 
-async fn view_data_get_cancelable(
-  state: &AppState,
-  req: &as2mca_api::requests::ViewDataGetCancelable<'_>,
-) -> Result<ViewData, Error> {
-  let mut strings: Vec<String> = vec![
+fn legacy_view_data(state: &AppState, req: &requests::ViewDataGetCancelable<'_>) -> Result<Option<ViewData>, Error> {
+  let Some(cache) = &state.cache else {
+    return Ok(None);
+  };
+  if req.use_archive_view == Some(true)
+    || req
+      .user_filter
+      .as_ref()
+      .is_some_and(|filter| filter.filters.iter().any(uses_v05_filter))
+  {
+    return Ok(None);
+  }
+  let keys = if req.order_by.is_some() || req.collection_filter.is_some() || req.class_filter.is_some() {
+    // Match cache entries written before complete API responses were recorded.
+    let query = quick_xml::se::to_string(&requests::ViewDataGetCancelable {
+      session_id: "",
+      use_archive_view: None,
+      ..req.clone()
+    })?;
+    vec!["view_data_get_cancelable_with_options".to_owned(), query]
+  } else {
+    legacy_view_data_cache_tags(req)
+  };
+  let tags: Vec<&str> = keys.iter().map(String::as_str).collect();
+  Ok(cache.get(&tags)?)
+}
+
+fn uses_v05_filter(filter: &requests::Filter<'_>) -> bool {
+  match filter {
+    requests::Filter::And(filters) | requests::Filter::Or(filters) => filters.iter().any(uses_v05_filter),
+    requests::Filter::Round(_) | requests::Filter::Date(_) => true,
+    requests::Filter::Simple(_) | requests::Filter::CaseInsensitive(_) => false,
+  }
+}
+
+fn legacy_view_data_cache_tags(req: &requests::ViewDataGetCancelable<'_>) -> Vec<String> {
+  let mut tags = vec![
+    "view_data_get_cancelable".to_owned(),
     req.class_id.to_owned(),
     req.view_short_name.to_owned(),
     req.hint.to_owned(),
@@ -1031,56 +958,60 @@ async fn view_data_get_cancelable(
   ];
 
   if let Some(rows_limit) = req.rows_limit {
-    strings.push(rows_limit.to_string());
+    tags.push(rows_limit.to_string());
   }
 
   if let Some(f) = req.additional_filter_bind {
-    strings.push(f.clause.to_owned());
+    tags.push(f.clause.to_owned());
   }
 
   if let Some(f) = req.object_filter {
-    strings.push(f.object_id.to_string());
+    tags.push(f.object_id.to_string());
   }
 
   if let Some(f) = &req.user_filter {
     if let Some(f) = f.extra_filter {
-      strings.push(f.to_owned());
+      tags.push(f.to_owned());
     }
 
-    let all_values: Vec<String> = f.filters.iter().flat_map(Filter::extract_all_strings).collect();
-    strings.extend_from_slice(&all_values);
+    for filter in &f.filters {
+      append_filter_tags(&mut tags, filter);
+    }
   }
 
-  let objects_tags: Vec<&str> = strings.iter().map(String::as_str).collect();
-  let base_tags: Vec<&str> = vec!["view_data_get_cancelable"];
-  let tags = [base_tags, objects_tags].concat();
+  tags
+}
 
-  cached(
-    state,
-    &tags,
-    move |client| async move {
-      let row = client.view_data_get_cancelable(req).await?;
-      Ok(ViewData { row })
-    },
-    || ViewData { row: vec![] },
-  )
-  .await
+fn append_filter_tags(tags: &mut Vec<String>, filter: &requests::Filter<'_>) {
+  let (column_name, operator, value) = match filter {
+    requests::Filter::And(filters) | requests::Filter::Or(filters) => {
+      for filter in filters {
+        append_filter_tags(tags, filter);
+      }
+      return;
+    }
+    requests::Filter::Simple(filter) => (filter.column_name, filter.operator, filter.value),
+    requests::Filter::CaseInsensitive(filter) => (filter.column_name, filter.operator, filter.value),
+    requests::Filter::Round(_) | requests::Filter::Date(_) => return,
+  };
+
+  tags.extend([column_name.to_owned(), operator.to_owned()]);
+  tags.extend(value.map(str::to_owned));
 }
 
 async fn object_class_and_archive_key_get(
   state: &AppState,
-  session_id: &str,
-  object_id: i64,
-  base_class_id: &str,
+  req: owned::ObjectClassAndArchiveKeyGet,
 ) -> Result<ObjectClassAndArchiveKey, Error> {
-  let object_id_tag = object_id.to_string();
+  let req = req.as_borrowed();
+  let object_id_tag = req.object_id.to_string();
 
   cached(
     state,
-    &["object_class_and_archive_key_get", &object_id_tag, base_class_id],
+    &["object_class_and_archive_key_get", &object_id_tag, req.base_class_id],
     move |client| async move {
       client
-        .object_class_and_archive_key_get(session_id, object_id, base_class_id)
+        .object_class_and_archive_key_get(req.session_id, req.object_id, req.base_class_id)
         .await
     },
     || ObjectClassAndArchiveKey {
@@ -1093,18 +1024,17 @@ async fn object_class_and_archive_key_get(
 
 async fn object_backward_references_get(
   state: &AppState,
-  session_id: &str,
-  object_id: i64,
-  class_id: &str,
+  req: owned::ObjectBackwardReferencesGet,
 ) -> Result<BackwardReferences, Error> {
-  let object_id_tag = object_id.to_string();
+  let req = req.as_borrowed();
+  let object_id_tag = req.object_id.to_string();
 
   cached(
     state,
-    &["object_backward_references_get", &object_id_tag, class_id],
+    &["object_backward_references_get", &object_id_tag, req.class_id],
     move |client| async move {
       let body = client
-        .object_backward_references_get(session_id, object_id, class_id)
+        .object_backward_references_get(req.session_id, req.object_id, req.class_id)
         .await?;
       Ok(BackwardReferences { body })
     },
@@ -1113,12 +1043,9 @@ async fn object_backward_references_get(
   .await
 }
 
-async fn objects_lock(
-  state: &AppState,
-  session_id: &str,
-  objects: &[as2mca_api::requests::Object<'_>],
-) -> Result<LockResult, Error> {
-  let strings: Vec<String> = objects.iter().map(|o| o.id.to_string()).collect();
+async fn objects_lock(state: &AppState, req: owned::ObjectsLock) -> Result<LockResult, Error> {
+  let req = &req.as_borrowed();
+  let strings: Vec<String> = req.objects.iter().map(|o| o.id.to_string()).collect();
   let objects_tags: Vec<&str> = strings.iter().map(String::as_str).collect();
   let base_tags: Vec<&str> = vec!["objects_lock"];
   let tags = [base_tags, objects_tags].concat();
@@ -1127,7 +1054,7 @@ async fn objects_lock(
     state,
     &tags,
     move |client| async move {
-      let message = client.objects_lock(session_id, objects).await?;
+      let message = client.objects_lock(req).await?;
       Ok(LockResult { message })
     },
     || LockResult { message: None },
@@ -1135,21 +1062,25 @@ async fn objects_lock(
   .await
 }
 
-async fn objects_unlock(state: &AppState, session_id: &str, clear_all_locks: Option<bool>) -> Result<Done, Error> {
+async fn objects_unlock(state: &AppState, req: owned::ObjectsUnlock) -> Result<Done, Error> {
   if let Some(client) = &state.proxy {
-    client.as2mca.objects_unlock(session_id, clear_all_locks).await?;
+    client
+      .as2mca
+      .objects_unlock(&req.session_id, req.clear_all_locks)
+      .await?;
   }
   Ok(Done {})
 }
 
-async fn method_parameters_get(state: &AppState, session_id: &str, method_id: i64) -> Result<MethodParameters, Error> {
-  let method_id_tag = method_id.to_string();
+async fn method_parameters_get(state: &AppState, req: owned::MethodParametersGet) -> Result<MethodParameters, Error> {
+  let req = req.as_borrowed();
+  let method_id_tag = req.method_id.to_string();
 
   cached(
     state,
     &["method_parameters_get", &method_id_tag],
     move |client| async move {
-      let parameters = client.method_parameters_get(session_id, method_id).await?;
+      let parameters = client.method_parameters_get(req.session_id, req.method_id).await?;
       Ok(MethodParameters { parameters })
     },
     || MethodParameters { parameters: vec![] },
@@ -1157,14 +1088,15 @@ async fn method_parameters_get(state: &AppState, session_id: &str, method_id: i6
   .await
 }
 
-async fn method_variables_get(state: &AppState, session_id: &str, method_id: i64) -> Result<MethodVariables, Error> {
-  let method_id_tag = method_id.to_string();
+async fn method_variables_get(state: &AppState, req: owned::MethodVariablesGet) -> Result<MethodVariables, Error> {
+  let req = req.as_borrowed();
+  let method_id_tag = req.method_id.to_string();
 
   cached(
     state,
     &["method_variables_get", &method_id_tag],
     move |client| async move {
-      let variables = client.method_variables_get(session_id, method_id).await?;
+      let variables = client.method_variables_get(req.session_id, req.method_id).await?;
       Ok(MethodVariables { variables })
     },
     || MethodVariables { variables: vec![] },
@@ -1172,14 +1104,15 @@ async fn method_variables_get(state: &AppState, session_id: &str, method_id: i64
   .await
 }
 
-async fn method_controls_get(state: &AppState, session_id: &str, method_id: i64) -> Result<Controls, Error> {
-  let method_id_tag = method_id.to_string();
+async fn method_controls_get(state: &AppState, req: owned::MethodControlsGet) -> Result<Controls, Error> {
+  let req = req.as_borrowed();
+  let form_id_tag = req.form_id.to_string();
 
   cached(
     state,
-    &["method_controls_get", &method_id_tag],
+    &["method_controls_get", &form_id_tag],
     move |client| async move {
-      let controls = client.method_controls_get(session_id, method_id).await?;
+      let controls = client.method_controls_get(req.session_id, req.form_id).await?;
       Ok(Controls { controls })
     },
     || Controls { controls: vec![] },
@@ -1187,14 +1120,15 @@ async fn method_controls_get(state: &AppState, session_id: &str, method_id: i64)
   .await
 }
 
-async fn method_client_script_get(state: &AppState, session_id: &str, method_id: i64) -> Result<ClientScript, Error> {
-  let method_id_tag = method_id.to_string();
+async fn method_client_script_get(state: &AppState, req: owned::MethodClientScriptGet) -> Result<ClientScript, Error> {
+  let req = req.as_borrowed();
+  let method_id_tag = req.method_id.to_string();
 
   cached(
     state,
     &["method_client_script_get", &method_id_tag],
     move |client| async move {
-      let text = client.method_client_script_get(session_id, method_id).await?;
+      let text = client.method_client_script_get(req.session_id, req.method_id).await?;
       Ok(ClientScript {
         text: text.unwrap_or_default(),
       })
@@ -1204,14 +1138,15 @@ async fn method_client_script_get(state: &AppState, session_id: &str, method_id:
   .await
 }
 
-async fn method_begin(state: &AppState, session_id: &str, method_id: i64) -> Result<MethodFrame, Error> {
-  let method_id_tag = method_id.to_string();
+async fn method_begin(state: &AppState, req: owned::MethodBegin) -> Result<MethodFrame, Error> {
+  let req = req.as_borrowed();
+  let method_id_tag = req.method_id.to_string();
 
   cached(
     state,
     &["method_begin", &method_id_tag],
     move |client| async move {
-      let frame_id = client.method_begin(session_id, method_id).await?;
+      let frame_id = client.method_begin(req.session_id, req.method_id).await?;
       Ok(MethodFrame {
         frame_id: Some(frame_id),
       })
@@ -1221,14 +1156,15 @@ async fn method_begin(state: &AppState, session_id: &str, method_id: i64) -> Res
   .await
 }
 
-async fn method_end(state: &AppState, session_id: &str, frame_id: i64) -> Result<MethodFrame, Error> {
-  let frame_id_tag = frame_id.to_string();
+async fn method_end(state: &AppState, req: owned::MethodEnd) -> Result<MethodFrame, Error> {
+  let req = req.as_borrowed();
+  let frame_id_tag = req.frame_id.to_string();
 
   cached(
     state,
     &["method_end", &frame_id_tag],
     move |client| async move {
-      let frame_id = client.method_end(session_id, frame_id).await?;
+      let frame_id = client.method_end(req.session_id, req.frame_id).await?;
       Ok(MethodFrame { frame_id })
     },
     || MethodFrame { frame_id: None },
@@ -1236,14 +1172,23 @@ async fn method_end(state: &AppState, session_id: &str, frame_id: i64) -> Result
   .await
 }
 
-async fn method_validate_default(
-  state: &AppState,
-  req: &as2mca_api::requests::MethodValidateDefault<'_>,
-) -> Result<Validate, Error> {
-  let strings = MethodValidateDefault::extract_all_strings(req);
-  let objects_tags: Vec<&str> = strings.iter().map(String::as_str).collect();
-  let base_tags: Vec<&str> = vec!["method_validate_default"];
-  let tags = [base_tags, objects_tags].concat();
+async fn method_validate_default(state: &AppState, req: owned::MethodValidateDefault) -> Result<Validate, Error> {
+  let req = &req.as_borrowed();
+  let mut keys = vec![
+    "method_validate_default".to_owned(),
+    req.method_id.to_string(),
+    req.info.to_owned(),
+    req.do_commit.to_string(),
+    req.class_id.to_owned(),
+    req.debug_level.to_string(),
+    req.is_called_from_another_method.to_string(),
+    req.read_only.to_string(),
+    req.get_debug_text.to_string(),
+    req.optimized_grid_updates.to_string(),
+  ];
+  keys.extend(req.lock_object_class_id.map(str::to_owned));
+  keys.extend(req.object_id.iter().map(ToString::to_string));
+  let tags: Vec<&str> = keys.iter().map(String::as_str).collect();
 
   cached(
     state,
@@ -1258,11 +1203,19 @@ async fn method_validate_default(
   .await
 }
 
-async fn method_validate(state: &AppState, req: &as2mca_api::requests::MethodValidate<'_>) -> Result<Validate, Error> {
-  let strings = MethodValidate::extract_all_strings(req);
-  let objects_tags: Vec<&str> = strings.iter().map(String::as_str).collect();
-  let base_tags: Vec<&str> = vec!["method_validate"];
-  let tags = [base_tags, objects_tags].concat();
+async fn method_validate(state: &AppState, req: owned::MethodValidate) -> Result<Validate, Error> {
+  let req = &req.as_borrowed();
+  let mut keys = vec![
+    "method_validate".to_owned(),
+    req.method_id.to_string(),
+    req.r#type.to_string(),
+    req.info.to_owned(),
+    req.do_commit.to_string(),
+    req.get_debug_text.to_string(),
+    req.optimized_grid_updates.to_string(),
+  ];
+  append_method_input_tags(&mut keys, &req.controls_states, &req.plpcall_parameters);
+  let tags: Vec<&str> = keys.iter().map(String::as_str).collect();
 
   cached(
     state,
@@ -1277,14 +1230,16 @@ async fn method_validate(state: &AppState, req: &as2mca_api::requests::MethodVal
   .await
 }
 
-async fn method_execute(
-  state: &AppState,
-  req: &as2mca_api::requests::MethodExecute<'_>,
-) -> Result<MethodResult, Error> {
-  let strings = MethodExecute::extract_all_strings(req);
-  let objects_tags: Vec<&str> = strings.iter().map(String::as_str).collect();
-  let base_tags: Vec<&str> = vec!["method_execute"];
-  let tags = [base_tags, objects_tags].concat();
+async fn method_execute(state: &AppState, req: owned::MethodExecute) -> Result<MethodResult, Error> {
+  let req = &req.as_borrowed();
+  let mut keys = vec![
+    "method_execute".to_owned(),
+    req.method_id.to_string(),
+    req.do_commit.to_string(),
+    req.optimized_grid_updates.to_string(),
+  ];
+  append_method_input_tags(&mut keys, &req.controls_states, &req.plpcall_parameters);
+  let tags: Vec<&str> = keys.iter().map(String::as_str).collect();
 
   cached(
     state,
@@ -1296,6 +1251,30 @@ async fn method_execute(
     },
   )
   .await
+}
+
+fn append_method_input_tags(
+  tags: &mut Vec<String>,
+  controls: &[requests::ControlState<'_>],
+  parameters: &[requests::PLPCallParameter<'_>],
+) {
+  for control in controls {
+    tags.extend([control.id.to_string(), control.value.to_owned()]);
+  }
+
+  for parameter in parameters {
+    for entity in parameter.source.iter().chain(&parameter.target) {
+      match entity {
+        requests::PLPEntity::PLPConstant(constant) => tags.push(constant.value.to_owned()),
+        requests::PLPEntity::PLPVariable(variable) => {
+          tags.extend([variable.method_id.to_string(), variable.name.to_owned()]);
+        }
+        requests::PLPEntity::PLPParameter(parameter) => {
+          tags.extend([parameter.method_id.to_string(), parameter.name.to_owned()]);
+        }
+      }
+    }
+  }
 }
 
 async fn cached<'a, T, F, D, Fut>(state: &'a AppState, tags: &[&str], f: F, df: D) -> Result<T, Error>
