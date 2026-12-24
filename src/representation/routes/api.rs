@@ -61,6 +61,11 @@ pub async fn api(
   let request: Request = match quick_xml::de::from_str(body_str) {
     Ok(req) => req,
     Err(err) => {
+      if replay::is_view_query(body_str)
+        && let Some(response) = replay::exchange(&state, body_str).await?
+      {
+        return Ok(response);
+      }
       if let Ok(replay::LobRequest::Request { command }) = replay::lob_request(body_str) {
         match command {
           replay::LobCommand::Clob(_req) => {
@@ -917,7 +922,8 @@ fn legacy_view_data(state: &AppState, req: &requests::ViewDataGetCancelable<'_>)
   let Some(cache) = &state.cache else {
     return Ok(None);
   };
-  if req.use_archive_view == Some(true)
+  if req.referencing_filter.is_some()
+    || req.use_archive_view == Some(true)
     || req
       .user_filter
       .as_ref()
@@ -1009,11 +1015,7 @@ async fn object_class_and_archive_key_get(
   cached(
     state,
     &["object_class_and_archive_key_get", &object_id_tag, req.base_class_id],
-    move |client| async move {
-      client
-        .object_class_and_archive_key_get(req.session_id, req.object_id, req.base_class_id)
-        .await
-    },
+    move |client| async move { client.object_class_and_archive_key_get(&req).await },
     || ObjectClassAndArchiveKey {
       class_id: None,
       archive_key: None,
@@ -1028,14 +1030,24 @@ async fn object_backward_references_get(
 ) -> Result<BackwardReferences, Error> {
   let req = req.as_borrowed();
   let object_id_tag = req.object_id.to_string();
+  let unfiltered_tags = ["object_backward_references_get", &object_id_tag, req.class_id];
+  let reference_class_tag = req.reference_class_id.map(hex::encode);
+  let tags: &[&str] = match &reference_class_tag {
+    // Cache tags are joined with '+', which can appear in a class ID.
+    Some(tag) => &[
+      "object_backward_references_get_with_reference_class",
+      &object_id_tag,
+      req.class_id,
+      tag,
+    ],
+    None => &unfiltered_tags,
+  };
 
   cached(
     state,
-    &["object_backward_references_get", &object_id_tag, req.class_id],
+    tags,
     move |client| async move {
-      let body = client
-        .object_backward_references_get(req.session_id, req.object_id, req.class_id)
-        .await?;
+      let body = client.object_backward_references_get(&req).await?;
       Ok(BackwardReferences { body })
     },
     || BackwardReferences { body: vec![] },
@@ -1296,4 +1308,196 @@ where
     return Ok(data);
   }
   Ok(df())
+}
+
+#[cfg(test)]
+mod tests {
+  use std::sync::Arc;
+
+  use axum::{Router, body::to_bytes, routing::post};
+
+  use super::*;
+  use crate::infrastructure::{cache::DiskCacheManager, proxy::Proxy};
+
+  async fn send_request(state: &AppState, xml: String) -> Response<Body> {
+    api(
+      State(state.clone()),
+      WarPath("mock".into()),
+      JSessionId("cookie-session".into()),
+      Bytes::from(xml),
+    )
+    .await
+    .unwrap()
+  }
+
+  async fn request(state: &AppState, command: &str) -> String {
+    let response = send_request(state, format!("<Request>{command}</Request>")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    String::from_utf8(body.to_vec()).unwrap()
+  }
+
+  async fn start_upstream(router: Router) -> (Arc<Proxy>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let reqwest = reqwest::Client::new();
+    let proxy = Proxy {
+      as2mca: Client::with_client(base_url.as_str(), reqwest.clone()).unwrap(),
+      reqwest,
+      base_url,
+      session: Session {
+        session_id: "upstream".into(),
+        debug_pipe_name: String::new(),
+      },
+    };
+    (Arc::new(proxy), server)
+  }
+
+  fn view_data_request(session: &str, filter: &str) -> String {
+    format!(
+      r#"<ViewDataGetCancelable SessionID="{session}" ClassID="source" ViewShortName="main" Hint="FIRST_ROWS" AllowTimestampMilliseconds="true">{filter}</ViewDataGetCancelable>"#
+    )
+  }
+
+  #[tokio::test]
+  async fn referencing_filter_skips_legacy_view_data_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = DiskCacheManager::new(temp.path().join("cache.redb")).unwrap();
+    cache
+      .set_bytes(
+        &["view_data_get_cancelable", "source", "main", "FIRST_ROWS", "true"],
+        br#"<ViewData><Row><RowItem ColumnName="NAME" Value="legacy row"/></Row></ViewData>"#,
+      )
+      .unwrap();
+    let state = AppState::new("mock", None, Some(cache));
+
+    let unfiltered = request(&state, &view_data_request("session", "")).await;
+    assert!(unfiltered.contains("legacy row"), "{unfiltered}");
+
+    let filtered = request(
+      &state,
+      &view_data_request("session", r#"<ReferencingFilter ReferencingObjectID="42"/>"#),
+    )
+    .await;
+    assert_eq!(filtered, format!("{XML_HEADER}<Response><ViewData/></Response>"));
+  }
+
+  #[tokio::test]
+  async fn replay_ignores_session_id_but_keeps_raw_referencing_filter() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = DiskCacheManager::new(temp.path().join("cache.redb")).unwrap();
+    let filter = r#"<ReferencingFilter ReferencingObjectID="42"><ReferencingColumn Name="OWNER"></ReferencingColumn></ReferencingFilter>"#;
+    let key = format!(
+      r#"<Request><ViewDataGetCancelable ClassID="source" ViewShortName="main" Hint="FIRST_ROWS" AllowTimestampMilliseconds="true">{filter}</ViewDataGetCancelable></Request>"#
+    );
+    let recorded =
+      r#"<Response><ViewData><Row><RowItem ColumnName="NAME" Value="recorded row"/></Row></ViewData></Response>"#;
+    cache
+      .set_bytes(&["api-response-v0.5", &key], recorded.as_bytes())
+      .unwrap();
+    let state = AppState::new("mock", None, Some(cache));
+
+    let request_filter = filter.replace("></ReferencingColumn>", "/>");
+    for session in ["first-session", "another-session"] {
+      assert_eq!(
+        request(&state, &view_data_request(session, &request_filter)).await,
+        recorded
+      );
+    }
+    let changed_filter = request_filter.replace("OWNER", "CREATOR");
+    assert_eq!(
+      request(&state, &view_data_request("another-session", &changed_filter)).await,
+      format!("{XML_HEADER}<Response><ViewData/></Response>")
+    );
+  }
+
+  #[tokio::test]
+  async fn rejected_view_filter_is_forwarded_and_its_protocol_error_is_replayed() {
+    let filter = r#"<ReferencingFilter ReferencingObjectID="not-a-number"></ReferencingFilter>"#;
+    let command = view_data_request("client-session", filter);
+    assert!(quick_xml::de::from_str::<Request>(&format!("<Request>{command}</Request>")).is_err());
+    let protocol_error = r#"<Response><Error Message="Invalid object ID" Details="not-a-number"/></Response>"#;
+    let expected_upstream = format!(
+      "{XML_HEADER}<Request>{}</Request>",
+      view_data_request("upstream", filter)
+    );
+    let router = Router::new().route(
+      "/api",
+      post(move |body: String| async move {
+        if body == expected_upstream {
+          protocol_error.to_owned()
+        } else {
+          format!("Unexpected upstream request: {body}")
+        }
+      }),
+    );
+    let (proxy, server) = start_upstream(router).await;
+    let temp = tempfile::tempdir().unwrap();
+    let cache_path = temp.path().join("cache.redb");
+    let cache = DiskCacheManager::new(&cache_path).unwrap();
+    let state = AppState::new("mock", Some(proxy), Some(cache));
+    assert_eq!(request(&state, &command).await, protocol_error);
+    server.abort();
+    drop(state);
+
+    let cache = DiskCacheManager::new(cache_path).unwrap();
+    let state = AppState::new("mock", None, Some(cache));
+    let replay_command = view_data_request("another-session", filter);
+    assert_eq!(request(&state, &replay_command).await, protocol_error);
+
+    for xml in [
+      format!("<Request>{replay_command}"),
+      format!("<Request>{replay_command}</Request><"),
+      format!("<Request>{}</Request>", replay_command.replace("not-a-number", "other")),
+    ] {
+      assert_eq!(send_request(&state, xml).await.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+  }
+
+  #[tokio::test]
+  async fn backward_reference_filter_is_forwarded_and_cached_separately() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = DiskCacheManager::new(temp.path().join("cache.redb")).unwrap();
+    cache
+      .set_bytes(
+        &["object_backward_references_get", "42", "target"],
+        br#"<BackwardReferences><BackwardReference ClassID="legacy"/></BackwardReferences>"#,
+      )
+      .unwrap();
+    let upstream = Router::new().route(
+      "/api",
+      post(|body: String| async move {
+        if body.contains(r#"ReferenceClassID="source""#) {
+          r#"<Response><BackwardReferences><BackwardReference ClassID="source"/></BackwardReferences></Response>"#
+        } else {
+          "<Response><BackwardReferences/></Response>"
+        }
+      }),
+    );
+    let (proxy, server) = start_upstream(upstream).await;
+    let mut state = AppState::new("mock", Some(proxy), Some(cache));
+    let filtered =
+      r#"<ObjectBackwardReferencesGet SessionID="session" ObjectID="42" ClassID="target" ReferenceClassID="source"/>"#;
+    let response = request(&state, filtered).await;
+    server.abort();
+    assert!(
+      response.contains(r#"<BackwardReference ClassID="source""#),
+      "{response}"
+    );
+
+    state.proxy = None;
+    assert_eq!(request(&state, filtered).await, response);
+    let unfiltered = request(
+      &state,
+      r#"<ObjectBackwardReferencesGet SessionID="another-session" ObjectID="42" ClassID="target"/>"#,
+    )
+    .await;
+    assert!(
+      unfiltered.contains(r#"<BackwardReference ClassID="legacy""#),
+      "{unfiltered}"
+    );
+    let other_filter = filtered.replace("source", "other");
+    assert!(!request(&state, &other_filter).await.contains("<BackwardReference "));
+  }
 }

@@ -72,11 +72,11 @@ dependencies = [
 
 [[package]]
 name = "as2mca-api"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f67ad37e0fa52f806cade0a6e3d8ff2a3478b56a4b6a9fda3c2d43e871ea4a29"
+checksum = "23d99df42d0fe137722d00a1bc44cb33321fad3c057e023dfb70b3ee4cd68470"
 dependencies = [
- "quick-xml",
+ "quick-xml 0.43.0",
  "reqwest",
  "serde",
  "thiserror",
@@ -97,7 +97,7 @@ dependencies = [
  "fake",
  "hex",
  "log",
- "quick-xml",
+ "quick-xml 0.42.0",
  "redb",
  "reqwest",
  "serde",
@@ -1405,6 +1405,16 @@ name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
  "serde",

@@ -41,6 +41,58 @@ pub(super) fn lob_request(xml: &str) -> Result<LobRequest, Error> {
   )?)
 }
 
+pub(super) fn is_view_query(xml: &str) -> bool {
+  // A typed filter can fail to deserialize even when the XML is well formed.
+  // Check the whole envelope before reusing the first command's cache entry.
+  let mut reader = Reader::from_str(xml);
+  reader.config_mut().expand_empty_elements = true;
+  reader.config_mut().check_comments = true;
+  reader.config_mut().trim_text(true);
+  let mut depth = 0;
+  let mut has_query = false;
+  while let Ok(event) = reader.read_event() {
+    match event {
+      Event::Start(element) => {
+        if depth == 0 && (has_query || element.name().as_ref() != "Request") {
+          return false;
+        }
+        if depth == 1 && !has_query {
+          has_query = matches!(
+            element.name().as_ref(),
+            "ViewDataGet"
+              | "ViewDataGetCancelable"
+              | "ViewDataCountGet"
+              | "ViewDataCountGetCancelable"
+              | "ViewDataStatisticsOnColumnGet"
+              | "ViewDataStatisticsOnColumnGetCancelable"
+              | "ViewDataSumColumnsGet"
+              | "ViewDataSumColumnsGetCancelable"
+          );
+          if !has_query {
+            return false;
+          }
+        }
+        if element.attributes().any(|attribute| attribute.is_err()) {
+          return false;
+        }
+        depth += 1;
+      }
+      Event::End(_) => {
+        depth -= 1;
+        if depth == 0 && !has_query {
+          return false;
+        }
+      }
+      Event::Eof => return depth == 0 && has_query,
+      Event::Comment(_) | Event::PI(_) => {}
+      Event::Decl(_) | Event::DocType(_) if depth == 0 && !has_query => {}
+      Event::Text(_) | Event::CData(_) | Event::GeneralRef(_) if depth >= 2 => {}
+      _ => return false,
+    }
+  }
+  false
+}
+
 pub(super) async fn exchange(state: &AppState, request_xml: &str) -> Result<Option<Response<Body>>, Error> {
   let key = first_command(request_xml, SessionId::Remove)?;
   let tags = ["api-response-v0.5", std::str::from_utf8(&key)?];
