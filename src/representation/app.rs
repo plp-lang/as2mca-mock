@@ -17,6 +17,7 @@ use tower_http::{
 use tracing::Level;
 
 use crate::{
+  demo::{self, Catalog},
   error::Error,
   infrastructure::{cache::DiskCacheManager, proxy::Proxy},
   representation::{
@@ -45,6 +46,13 @@ impl AppState {
       cache: cache.map(Arc::new),
       web_app_name: web_app_name.to_string().into_boxed_str(),
     }
+  }
+
+  pub(crate) fn demo_catalog(&self) -> Result<Option<&'static Catalog>, Error> {
+    if self.proxy.is_some() || self.cache.is_some() {
+      return Ok(None);
+    }
+    Ok(Some(demo::catalog()?))
   }
 }
 

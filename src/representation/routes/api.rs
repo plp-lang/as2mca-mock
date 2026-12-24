@@ -38,7 +38,7 @@ use crate::{
   },
 };
 
-use super::replay;
+use super::{demo, replay};
 
 macro_rules! replay_or {
   ($state:expr, $request_xml:expr, $fallback:expr) => {
@@ -91,6 +91,12 @@ pub async fn api(
   };
 
   let State(state) = state;
+  if let Some(catalog) = state.demo_catalog()?
+    && let Some(body) = demo::metadata(catalog, &request.body)
+  {
+    return xml_response(body);
+  }
+
   let body = match request.body {
     RequestBody::AuthenticationURLGet(req) => authentication_url_get(&state, req, &war_name)
       .await
@@ -244,6 +250,10 @@ pub async fn api(
     _ => return forward_unhandled_request(&state, body).await,
   };
 
+  xml_response(body)
+}
+
+fn xml_response(body: ResponseBody) -> Result<Response<Body>, Error> {
   let data = ResponseXML { body };
   let body = XML_HEADER.to_owned() + &quick_xml::se::to_string(&data)?;
 

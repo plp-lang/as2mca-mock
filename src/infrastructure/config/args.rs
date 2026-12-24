@@ -16,10 +16,11 @@ pub enum LogFormat {
 #[command(author, version, long_about = None)]
 pub struct Args {
   /// Режим работы сервера:
+  /// - mock: использовать встроенный демонстрационный каталог
   /// - cache: использовать кэш из диска для выдачи результатов на запросы
   /// - proxy: перенаправлять запрос на СП
   /// - cache+proxy: перенаправлять запрос на СП и кешировать ответы на диск
-  #[arg(long, env = "AS2MCA_MOCK_MODE", default_value = "cache+proxy")]
+  #[arg(long, env = "AS2MCA_MOCK_MODE", default_value = "mock")]
   pub mode: String,
 
   /// URL сервера приложений
@@ -74,9 +75,17 @@ pub struct Args {
 
 /// # Errors
 pub fn validate_args(args: &Args) -> Result<(bool, bool), String> {
-  let mode = args.mode.as_str();
-  let is_proxy = mode.contains("proxy");
-  let is_cache = mode.contains("cache");
+  let (is_proxy, is_cache) = match args.mode.as_str() {
+    "" | "mock" => (false, false),
+    "proxy" => (true, false),
+    "cache" => (false, true),
+    "cache+proxy" | "proxy+cache" => (true, true),
+    mode => {
+      return Err(format!(
+        "Unknown mode {mode:?}; expected mock, cache, proxy, cache+proxy or proxy+cache"
+      ));
+    }
+  };
 
   if is_proxy {
     if args.url.is_none() {
@@ -102,4 +111,45 @@ pub fn validate_args(args: &Args) -> Result<(bool, bool), String> {
   }
 
   Ok((is_proxy, is_cache))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn default_mode_is_mock() {
+    use clap::{CommandFactory, FromArgMatches};
+
+    let matches = Args::command()
+      .mut_arg("mode", |arg| arg.env(None))
+      .get_matches_from(["as2mca-mock"]);
+    let args = Args::from_arg_matches(&matches).unwrap();
+    assert_eq!(args.mode, "mock");
+    assert_eq!(validate_args(&args), Ok((false, false)));
+  }
+
+  #[test]
+  fn mock_needs_no_backend_and_only_exact_backend_modes_are_accepted() {
+    for (mode, expected) in [
+      ("", Ok((false, false))),
+      ("mock", Ok((false, false))),
+      ("cache", Ok((false, true))),
+      ("proxy", Ok((true, false))),
+      ("cache+proxy", Ok((true, true))),
+      ("proxy+cache", Ok((true, true))),
+      ("proxxy", Err(())),
+      ("cached", Err(())),
+      ("proxy-cache", Err(())),
+      ("cache+proxy+mock", Err(())),
+    ] {
+      let mut args = Args::parse_from(["as2mca-mock", "--mode", mode]);
+      let (use_proxy, use_cache) = expected.unwrap_or_default();
+      args.url = use_proxy.then(|| "http://127.0.0.1:3000/".into());
+      args.username = use_proxy.then(|| "demo".into());
+      args.password = use_proxy.then(|| "demo".into());
+      args.cache_path = use_cache.then(|| "demo.redb".into());
+      assert_eq!(validate_args(&args).map_err(|_| ()), expected, "{mode:?}");
+    }
+  }
 }
