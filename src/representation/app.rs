@@ -25,6 +25,7 @@ use crate::{
     routes::{
       api::{api, not_found},
       auth::authbasic,
+      demo::queries::Jobs,
       health::health,
       sde::sde,
     },
@@ -36,6 +37,7 @@ pub struct AppState {
   pub(crate) web_app_name: Box<str>,
   pub(crate) proxy: Option<Arc<Proxy>>,
   pub(crate) cache: Option<Arc<DiskCacheManager>>,
+  pub(crate) demo_jobs: Arc<Jobs>,
 }
 
 impl AppState {
@@ -45,6 +47,7 @@ impl AppState {
       proxy,
       cache: cache.map(Arc::new),
       web_app_name: web_app_name.to_string().into_boxed_str(),
+      demo_jobs: Arc::default(),
     }
   }
 

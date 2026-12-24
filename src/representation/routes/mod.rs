@@ -1,6 +1,6 @@
 pub mod api;
 pub mod auth;
-mod demo;
+pub(super) mod demo;
 pub mod health;
 mod replay;
 pub mod sde;

@@ -7,6 +7,7 @@ use chrono::NaiveDate;
 use quick_xml::DeError;
 
 mod fixtures;
+pub(crate) mod query;
 pub(crate) use fixtures::GUIDE_GROUP;
 
 static CATALOG: LazyLock<Result<Catalog, DeError>> = LazyLock::new(fixtures::build);
@@ -71,7 +72,7 @@ impl Catalog {
             || !dataset
               .rows
               .iter()
-              .any(|row| matches!(row.value(&metadata.alias), Some(Value::Reference { id, .. }) if id == object_id))
+              .any(|row| row.value(&metadata.alias).and_then(Value::reference_id) == Some(object_id))
           {
             return None;
           }
@@ -166,6 +167,10 @@ impl Dataset {
         Value::Number(number) => (number.to_string(), None),
         Value::Date(date) => (date.format("%d/%m/%Y").to_string(), None),
         Value::Reference { id, label } => (label.to_owned(), Some(id.to_string())),
+        Value::ReferenceId(id) => {
+          let value = id.to_string();
+          (value.clone(), Some(value))
+        }
         Value::Collection { id, size } => (size.to_string(), Some(id.to_owned())),
       };
       row_item.push(item(&column.wire_name, display));
@@ -216,6 +221,23 @@ pub enum Value {
   Text(&'static str),
   Number(i64),
   Date(NaiveDate),
-  Reference { id: i64, label: &'static str },
-  Collection { id: &'static str, size: usize },
+  Reference {
+    id: i64,
+    label: &'static str,
+  },
+  /// An object reference whose displayed value is the numeric object ID.
+  ReferenceId(i64),
+  Collection {
+    id: &'static str,
+    size: usize,
+  },
+}
+
+impl Value {
+  const fn reference_id(self) -> Option<i64> {
+    match self {
+      Self::Reference { id, .. } | Self::ReferenceId(id) => Some(id),
+      _ => None,
+    }
+  }
 }

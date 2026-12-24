@@ -39,6 +39,7 @@ use crate::{
 };
 
 use super::{demo, replay};
+use demo::queries;
 
 macro_rules! replay_or {
   ($state:expr, $request_xml:expr, $fallback:expr) => {
@@ -58,6 +59,23 @@ pub async fn api(
   body: Bytes,
 ) -> Result<Response<Body>, Error> {
   let body_str = std::str::from_utf8(body.as_ref())?;
+  let catalog = state.demo_catalog()?;
+  if let Some(catalog) = catalog {
+    match queries::validate(body_str) {
+      Ok(true) => {
+        let result = quick_xml::de::from_str::<Request>(body_str)
+          .map_err(|error| error.to_string())
+          .and_then(|request| queries::run(catalog, &state.demo_jobs, &request.body));
+        return match result {
+          Ok(queries::Reply::Typed(body)) => xml_response(body),
+          Ok(queries::Reply::Synchronous(data)) => xml_payload(data),
+          Err(details) => mock_query_error(details),
+        };
+      }
+      Err(details) => return mock_query_error(details),
+      Ok(false) => {}
+    }
+  }
   let request: Request = match quick_xml::de::from_str(body_str) {
     Ok(req) => req,
     Err(err) => {
@@ -91,7 +109,7 @@ pub async fn api(
   };
 
   let State(state) = state;
-  if let Some(catalog) = state.demo_catalog()?
+  if let Some(catalog) = catalog
     && let Some(body) = demo::metadata(catalog, &request.body)
   {
     return xml_response(body);
@@ -103,7 +121,12 @@ pub async fn api(
       .map(ResponseBody::AuthenticationURL)?,
     RequestBody::ProtocolInfoGet(req) => protocol_info_get(&state, req).await.map(ResponseBody::ProtocolInfo)?,
     RequestBody::SessionInit(req) => ResponseBody::Session(session_init(&state, req, session_id)),
-    RequestBody::Disconnect(req) => ResponseBody::Done(disconnect(req)),
+    RequestBody::Disconnect(req) => {
+      if catalog.is_some() {
+        state.demo_jobs.disconnect(&req.session_id);
+      }
+      ResponseBody::Done(disconnect(req))
+    }
     RequestBody::UserProfilePropertyGet(req) => user_profile_property_get(&state, req)
       .await
       .map(ResponseBody::UserProfileProperty)?,
@@ -254,7 +277,14 @@ pub async fn api(
 }
 
 fn xml_response(body: ResponseBody) -> Result<Response<Body>, Error> {
-  let data = ResponseXML { body };
+  xml_payload(ResponseXML { body })
+}
+
+fn mock_query_error(details: String) -> Result<Response<Body>, Error> {
+  Ok(crate::error::new_error("Invalid mock view query".into(), details)?.into_response())
+}
+
+fn xml_payload(data: impl Serialize) -> Result<Response<Body>, Error> {
   let body = XML_HEADER.to_owned() + &quick_xml::se::to_string(&data)?;
 
   let mut headers = HeaderMap::new();

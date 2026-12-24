@@ -73,6 +73,8 @@ pub(super) fn build() -> Result<Catalog, DeError> {
     .zip(0_i32..)
     .map(|(&(name, branch, dependents), offset)| customer(name, branch, dependents, offset, &contact_rows))
     .collect();
+  let mut contact_owner = column("Владелец", "OWNER_ID", "C_OWNER_ID", ColumnBase::Number, 3);
+  contact_owner.target_class_id = Some(CUSTOMERS.to_owned());
 
   Ok(Catalog {
     datasets: [
@@ -100,7 +102,7 @@ pub(super) fn build() -> Result<Catalog, DeError> {
         vec![
           column("Вид контакта", "TYPE", "C_TYPE", ColumnBase::String, 1),
           column("Значение", "VALUE", "C_VALUE", ColumnBase::String, 2),
-          column("Владелец", "OWNER_ID", "C_OWNER_ID", ColumnBase::Number, 3),
+          contact_owner,
         ],
         contact_rows,
       ),
@@ -165,7 +167,7 @@ fn contact(id: i64, owner: i64, collection_id: &'static str, kind: &'static str,
     values: vec![
       ("C_TYPE", Value::Text(kind)),
       ("C_VALUE", Value::Text(address)),
-      ("C_OWNER_ID", Value::Number(owner)),
+      ("C_OWNER_ID", Value::ReferenceId(owner)),
     ],
   }
 }

@@ -7,6 +7,8 @@ use as2mca_api::{
 
 use crate::demo::{Catalog, Dataset, GUIDE_GROUP};
 
+pub mod queries;
+
 pub(super) fn metadata(catalog: &Catalog, request: &RequestBody) -> Option<ResponseBody> {
   let classes = || catalog.datasets().iter().map(|dataset| &dataset.class);
   let response = match request {
