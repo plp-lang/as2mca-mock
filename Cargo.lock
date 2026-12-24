@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "as2mca-mock"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "as2mca-api",
  "axum",
