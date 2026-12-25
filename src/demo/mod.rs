@@ -79,12 +79,12 @@ impl Catalog {
           // The column qualifier ends in the displayed field; the reference points to its owner.
           let qual = metadata
             .qual
-            .rsplit_once('.')
-            .map_or(metadata.qual.as_str(), |(path, _)| path);
+            .as_deref()
+            .map(|qual| qual.rsplit_once('.').map_or(qual, |(path, _)| path).to_owned());
           Some(BackwardReference {
             class_id: Some(dataset.class.id.clone()),
             class_name: Some(dataset.class.name.clone()),
-            qual: Some(qual.to_owned()),
+            qual,
             qual_name: Some(metadata.name.clone()),
           })
         })

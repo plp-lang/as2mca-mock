@@ -959,7 +959,8 @@ async fn view_columns_get(state: &AppState, req: owned::ViewColumnsGet) -> Resul
 }
 
 fn legacy_view_data(state: &AppState, req: &requests::ViewDataGetCancelable<'_>) -> Result<Option<ViewData>, Error> {
-  let Some(cache) = &state.cache else {
+  // The old cache format could only record requests with a Hint.
+  let (Some(cache), Some(hint)) = (&state.cache, req.hint) else {
     return Ok(None);
   };
   if req.referencing_filter.is_some()
@@ -980,7 +981,7 @@ fn legacy_view_data(state: &AppState, req: &requests::ViewDataGetCancelable<'_>)
     })?;
     vec!["view_data_get_cancelable_with_options".to_owned(), query]
   } else {
-    legacy_view_data_cache_tags(req)
+    legacy_view_data_cache_tags(req, hint)
   };
   let tags: Vec<&str> = keys.iter().map(String::as_str).collect();
   Ok(cache.get(&tags)?)
@@ -994,12 +995,12 @@ fn uses_v05_filter(filter: &requests::Filter<'_>) -> bool {
   }
 }
 
-fn legacy_view_data_cache_tags(req: &requests::ViewDataGetCancelable<'_>) -> Vec<String> {
+fn legacy_view_data_cache_tags(req: &requests::ViewDataGetCancelable<'_>, hint: &str) -> Vec<String> {
   let mut tags = vec![
     "view_data_get_cancelable".to_owned(),
     req.class_id.to_owned(),
     req.view_short_name.to_owned(),
-    req.hint.to_owned(),
+    hint.to_owned(),
     req.allow_timestamp_milliseconds.to_string(),
   ];
 
@@ -1398,6 +1399,28 @@ mod tests {
     format!(
       r#"<ViewDataGetCancelable SessionID="{session}" ClassID="source" ViewShortName="main" Hint="FIRST_ROWS" AllowTimestampMilliseconds="true">{filter}</ViewDataGetCancelable>"#
     )
+  }
+
+  #[tokio::test]
+  async fn proxy_preserves_an_api_error_without_server_error_info() {
+    let error_xml = r#"<Response><Error Text="View unavailable"/></Response>"#;
+    let router = Router::new().route("/api", post(move || async move { error_xml }));
+    let (proxy, server) = start_upstream(router).await;
+    let state = AppState::new("mock", Some(proxy), None);
+
+    let response = api(
+      State(state),
+      WarPath("mock".into()),
+      JSessionId("cookie-session".into()),
+      Bytes::from_static(br#"<Request><ViewColumnsGet SessionID="upstream" ViewID="42"/></Request>"#),
+    )
+    .await
+    .unwrap_err()
+    .into_response();
+    server.abort();
+
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(body, format!("{XML_HEADER}{error_xml}"));
   }
 
   #[tokio::test]

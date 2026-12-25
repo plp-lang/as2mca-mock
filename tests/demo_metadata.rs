@@ -91,7 +91,7 @@ async fn mock_view_columns_preserve_the_cached_schema() {
   ] {
     let column = &columns.body[pos - 1];
     assert_eq!(column.alias, alias);
-    assert_eq!(column.qual, qual);
+    assert_eq!(column.qual.as_deref(), Some(qual));
     assert_eq!(column.target_class_id.as_deref(), Some(target));
   }
 }

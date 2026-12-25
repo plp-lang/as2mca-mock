@@ -92,7 +92,7 @@ impl IntoResponse for Error {
 
       Self::ProxyError(proxy::Error::As2mcaApi(as2mca_api::error::Error::Api { message, details, .. }))
       | Self::As2mcaApi(as2mca_api::error::Error::Api { message, details, .. }) => {
-        new_error(message, details).into_response()
+        error_response(message, details).into_response()
       }
 
       Self::Reqwest(err) => {
@@ -145,13 +145,17 @@ impl IntoResponse for Error {
 
 /// # Errors
 pub fn new_error(title: String, description: String) -> Result<impl IntoResponse, Error> {
+  error_response(title, Some(description))
+}
+
+fn error_response(title: String, description: Option<String>) -> Result<impl IntoResponse, Error> {
   let mut headers = HeaderMap::new();
   headers.insert(CONTENT_TYPE, "text/xml; charset=utf-8".parse()?);
 
   let response = as2mca_api::responses::Response {
     body: ResponseBody::Error(as2mca_api::responses::Error {
       text: title,
-      body: ServerErrorInfo { text: description },
+      body: description.map(|text| ServerErrorInfo { text }),
     }),
   };
 

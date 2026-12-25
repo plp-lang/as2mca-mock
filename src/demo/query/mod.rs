@@ -81,9 +81,11 @@ impl<'a> Query<'a> {
       .map_err(|_| "row count is too large".into())
   }
 
-  pub(crate) fn render(mut self, order: Option<&str>, limit: Option<i64>, hint: &str) -> QueryResult<Vec<Row>> {
+  pub(crate) fn render(mut self, order: Option<&str>, limit: Option<i64>, hint: Option<&str>) -> QueryResult<Vec<Row>> {
     // Optimizer hints have no effect on an in-memory scan.
-    if !matches!(hint, "" | "FIRST_ROWS" | "ALL_ROWS" | "RULE" | "CHOOSE") {
+    if let Some(hint) = hint
+      && !matches!(hint, "" | "FIRST_ROWS" | "ALL_ROWS" | "RULE" | "CHOOSE")
+    {
       return Err(format!("unsupported Hint: {hint}"));
     }
     let order = order

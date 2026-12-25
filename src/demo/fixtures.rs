@@ -227,7 +227,7 @@ fn view(id: i64, short_name: &str, name: &str) -> View {
 fn column(name: &str, qual: &str, alias: &str, base: ColumnBase, position: u32) -> Column {
   Column {
     name: name.to_owned(),
-    qual: qual.to_owned(),
+    qual: Some(qual.to_owned()),
     alias: alias.to_owned(),
     base,
     position,

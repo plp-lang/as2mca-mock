@@ -218,7 +218,7 @@ macro_rules! query {
 
 macro_rules! rows {
   ($catalog:expr, $req:ident) => {
-    query!($catalog, $req)?.render($req.order_by.as_deref(), $req.rows_limit, &$req.hint)
+    query!($catalog, $req)?.render($req.order_by.as_deref(), $req.rows_limit, $req.hint.as_deref())
   };
 }
 
